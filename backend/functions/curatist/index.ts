@@ -225,6 +225,10 @@ Deno.serve(async (req) => {
 
   try {
     // ----- public partner page (no sign-in) -----
+    if (action === "egress") { // network check for Shopify's IP allowlist (shows this server's outbound IP, ASN and region)
+      const r = await fetch("https://ipinfo.io/json"); const j = await r.json();
+      return json({ ip: j.ip, org: j.org, country: j.country, region: j.region });
+    }
     if (action === "page" || action === "apply") {
       const { data: st } = await db.from("curatist_settings").select("*").eq("slug", String(body.slug ?? "")).maybeSingle();
       if (!st) return fail("This page isn't available.", 404);
