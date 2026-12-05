@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Curatist</title>
+<!-- Replace with the client ID from the Dev Dashboard once the app is created -->
+<meta name="shopify-api-key" content="1f600d1083f3f6d38c3a44ca9e28f909">
+<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;1,6..72,400&family=Montserrat:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f8f4ee;--card:#fffdf9;--ink:#1f3d3a;--text:#2b2622;--mute:#857b72;--line:#e9e1d6;--soft:#eef2ef;--clay:#b5653f;--good:#2f6b4f;--warn:#a8741a;--bad:#a3362c}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 Montserrat,-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1080px;margin:0 auto;padding:22px 18px 70px}
+h1{font:400 36px/1.08 Newsreader,serif;color:var(--ink);margin:0 0 6px;letter-spacing:-.01em;text-wrap:balance}
+h1 em,h2 em{font-style:italic}
+h2{font:400 24px/1.15 Newsreader,serif;color:var(--ink);margin:0 0 8px;text-wrap:balance}
+h3{font:600 14px/1.3 Montserrat,sans-serif;margin:0 0 4px}
+p{margin:0 0 10px;text-wrap:pretty}
+.lead{color:var(--mute);margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 14px}
+.row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px;border-bottom:1px solid var(--line);padding-bottom:10px}
+.tab{font:inherit;font-weight:500;background:none;border:0;border-radius:999px;padding:7px 14px;color:var(--mute);cursor:pointer}
+.tab.on{background:var(--ink);color:#fffdf9}
+.tab .n{display:inline-block;margin-left:6px;background:var(--clay);color:#fff;border-radius:999px;padding:0 7px;font-size:11px}
+.b{font:inherit;font-weight:600;border-radius:999px;padding:8px 16px;border:1px solid var(--ink);background:var(--ink);color:#fffdf9;cursor:pointer}
+.b.ghost{background:transparent;color:var(--ink)}
+.b.sm{padding:5px 12px;font-size:13px}
+.b:disabled{opacity:.5;cursor:default}
+.meta{color:var(--mute);font-size:12.5px}
+.err{color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.stat{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 14px}
+.stat div{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+.stat b{display:block;font:400 26px/1.1 Newsreader,serif;color:var(--ink)}
+.grade{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;font:400 24px Newsreader,serif;color:#fff;flex:none}
+.gA{background:var(--good)}.gB{background:#5c8a6a}.gC{background:var(--warn)}.gD{background:var(--bad)}.gNew{background:#b9b0a5;font-size:13px;font-family:Montserrat}
+.kv{display:grid;grid-template-columns:1fr auto;gap:2px 12px;font-size:13px;margin:10px 0}
+.kv span:nth-child(odd){color:var(--mute)}
+.flag{font-size:12.5px;color:var(--bad);margin:2px 0}
+.pill{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;background:var(--soft);color:var(--ink)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-weight:600;color:var(--mute);border-bottom:1px solid var(--line);padding:8px 6px}
+td{border-bottom:1px solid var(--line);padding:8px 6px;vertical-align:top}
+tr.click{cursor:pointer}tr.click:hover td{background:#faf7f2}
+input,select,textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fff;color:var(--text)}
+textarea{min-height:70px}
+label{display:block;font-size:12.5px;font-weight:600;margin:10px 0 4px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+dialog{border:0;border-radius:18px;padding:0;max-width:620px;width:94vw;box-shadow:0 20px 60px rgba(0,0,0,.18)}
+dialog .card{margin:0;border:0}
+dialog::backdrop{background:rgba(30,25,20,.35)}
+.empty{text-align:center;padding:30px 10px;color:var(--mute)}
+@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+  <div class="row" style="align-items:flex-end">
+    <div><h1>Your partner brands, <em>in one place</em></h1>
+    <p class="lead" id="sub">Loading your store…</p></div>
+    <div><button class="b ghost sm" id="syncBtn">Refresh orders</button></div>
+  </div>
+  <nav class="tabs" id="tabs"></nav>
+  <div id="out"></div>
+</main>
+<dialog id="dlg"><div class="card" id="dlgBody"></div></dialog>
+<script>
+(() => {
+const FN = 'https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist';
+const APPLY = 'https://conniejxu.github.io/curatist/apply.html?s=';
+const APP_HANDLE = 'the-curatist';
+const out = document.getElementById('out'), dlg = document.getElementById('dlg'), dlgBody = document.getElementById('dlgBody');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const $m = n => n == null ? '–' : (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+const pct = n => n == null ? '–' : Math.round(n) + '%';
+const day = d => d ? new Date(d).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '–';
+let S = null, tab = new URLSearchParams(location.search).get('tab') || 'overview', days = 90;
+
+async function call(action, extra = {}) {
+  const token = await shopify.idToken();
+  const r = await fetch(FN, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ action, ...extra }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || 'Something went wrong. Reload to try again.');
+  return j;
+}
+const toast = (m, isError = false) => { try { shopify.toast.show(m, { isError }); } catch { } };
+const fail = e => { out.innerHTML = `<div class="card"><p class="err">${esc(e.message)}</p></div>`; };
+
+function tabs() {
+  const t = [['overview', 'Scorecards'], ['partners', 'Partners'], ['returns', 'Returns', S.open_returns], ['applications', 'Applications', S.new_applications], ['settings', 'Settings']];
+  document.getElementById('tabs').innerHTML = t.map(([k, l, n]) => `<button class="tab ${k === tab ? 'on' : ''}" data-t="${k}">${l}${n ? `<span class="n">${n}</span>` : ''}</button>`).join('');
+  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { tab = b.dataset.t; show(); });
+}
+function show() { tabs(); ({ overview, partners, returns, applications, settings })[tab]().catch(fail); }
+
+// ---------- Scorecards ----------
+async function overview() {
+  if (!S.has_orders) {
+    out.innerHTML = `<div class="card empty"><h2>Let's pull in your <em>Collective orders</em></h2>
+      <p>The Curatist reads orders tagged Shopify Collective from the last 60 days and builds a scorecard for every partner brand.</p>
+      <button class="b" id="first">Get my scorecards</button><p class="meta" id="fm"></p></div>`;
+    document.getElementById('first').onclick = runSync;
+    return;
+  }
+  out.innerHTML = `<div class="card empty">Loading scorecards…</div>`;
+  const { cards } = await call('scorecards', { days });
+  const live = cards.filter(c => c.orders);
+  const tot = k => live.reduce((a, c) => a + (c[k] || 0), 0);
+  const flagged = cards.filter(c => c.flags.length && c.status === 'active');
+  const over = cards.length > S.limit;
+  out.innerHTML = `
+  ${over ? `<div class="card" style="border-color:var(--clay)"><p><strong>You have ${cards.length} partners.</strong> Your plan covers ${S.limit}. Scorecards past the first ${S.limit} are hidden until you upgrade.</p><button class="b sm" id="plans">See plans</button></div>` : ''}
+  <div class="row" style="margin-bottom:10px"><p class="meta">Last ${days} days · ${live.length} partners with orders</p>
+    <select id="days" style="width:auto">${[30, 60, 90, 180, 365].map(d => `<option ${d === days ? 'selected' : ''} value="${d}">Last ${d} days</option>`).join('')}</select></div>
+  <div class="stat">
+    <div><b>${$m(tot('revenue'))}</b><span class="meta">Partner sales</span></div>
+    <div><b>${$m(tot('profit'))}</b><span class="meta">Profit after costs</span></div>
+    <div><b>${tot('orders')}</b><span class="meta">Orders</span></div>
+    <div><b>${flagged.length}</b><span class="meta">Partners need a look</span></div>
+  </div>
+  <div class="grid">${cards.slice(0, S.limit).map(card).join('') || '<div class="card empty">No partner orders in this window.</div>'}</div>
+  <p class="meta" style="margin-top:14px">Profit = sales, less refunds, what you pay the partner, their shipping charge, and return label costs net of return fees. Grades weigh on-time shipping (50%), cancellations, refunds, and orders still waiting to ship. Partners need 3 orders for a grade.</p>`;
+  document.getElementById('days').onchange = e => { days = +e.target.value; overview().catch(fail); };
+  const p = document.getElementById('plans'); if (p) p.onclick = openPlans;
+  out.querySelectorAll('[data-p]').forEach(b => b.onclick = () => partnerOrders(b.dataset.p));
+}
+function card(c) {
+  return `<div class="card">
+    <div class="row" style="flex-wrap:nowrap"><div><h3>${esc(c.partner)}</h3><span class="meta">${esc(c.tier)}${c.status !== 'active' ? ' · ' + esc(c.status) : ''}</span></div>
+    <div class="grade g${c.grade}" title="${c.score ?? ''}">${c.grade}</div></div>
+    <div class="kv">
+      <span>Sales</span><span>${$m(c.revenue)} · ${c.orders} orders</span>
+      <span>Profit</span><span style="color:${c.profit < 0 ? 'var(--bad)' : 'inherit'}">${$m(c.profit)}</span>
+      <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(agreed ${c.agreed_margin}%)</span>` : ''}</span>
+      <span>Ships in</span><span>${c.avg_ship_days == null ? '–' : c.avg_ship_days.toFixed(1) + ' days'} · ${pct(c.on_time_pct)} on time</span>
+      <span>Cancelled · Refunded</span><span>${c.cancel_pct}% · ${c.refund_pct}%</span>
+      <span>Their shipping</span><span>${$m(c.partner_shipping)}</span>
+    </div>
+    ${c.flags.map(f => `<p class="flag">• ${esc(f)}</p>`).join('')}
+    <button class="b ghost sm" data-p="${esc(c.partner)}" style="margin-top:8px">See orders</button>
+  </div>`;
+}
+async function partnerOrders(name) {
+  const { orders } = await call('orders', { partner: name });
+  modal(`<h2>${esc(name)}</h2><table><tr><th>Order</th><th>Placed</th><th>Shipped</th><th>Sales</th><th>Cost</th><th>Ship</th><th>Refunded</th></tr>
+    ${orders.map(o => `<tr><td>${esc(o.order_name)}${o.cancelled_at ? ' <span class="pill">cancelled</span>' : ''}</td><td>${day(o.created_at)}</td><td>${o.fulfilled_at ? day(o.fulfilled_at) + ` <span class="meta">(${((Date.parse(o.fulfilled_at) - Date.parse(o.created_at)) / 864e5).toFixed(1)}d)</span>` : '–'}</td><td>${$m(o.revenue)}</td><td>${$m(o.cost)}</td><td>${$m(o.partner_shipping)}</td><td>${o.refunded ? $m(o.refunded) : ''}</td></tr>`).join('')}</table>
+    <p style="margin-top:14px"><button class="b ghost sm" onclick="this.closest('dialog').close()">Close</button></p>`);
+}
+async function runSync() {
+  const b = document.getElementById('syncBtn'), f = document.getElementById('first');
+  [b, f].forEach(x => x && (x.disabled = true));
+  const fm = document.getElementById('fm'); if (fm) fm.textContent = 'Reading your orders. This takes under a minute…';
+  try { const r = await call('sync'); toast(`Read ${r.orders} Collective orders`); S = await call('hello'); head(); show(); }
+  catch (e) { fail(e); }
+  [b, f].forEach(x => x && (x.disabled = false));
+}
+
+// ---------- Partners ----------
+async function partners() {
+  const { partners } = await call('partners');
+  out.innerHTML = `<div class="card"><div class="row"><h2>Partner brands</h2><button class="b sm" id="add">Add a partner</button></div>
+    <p class="meta">Partners appear here on their first Collective order. Add terms, contacts, and return addresses so returns and margin checks work.</p>
+    ${partners.length ? `<table><tr><th>Brand</th><th>Tier</th><th>Margin</th><th>Contact</th><th>Return address</th><th>Status</th></tr>
+    ${partners.map((p, i) => `<tr class="click" data-i="${i}"><td><strong>${esc(p.name)}</strong>${p.vendors?.length ? `<br><span class="meta">${esc(p.vendors.join(', '))}</span>` : ''}</td><td>${esc(p.tier)}</td>
+      <td>${p.margin_pct != null ? p.margin_pct + '%' : (p.tier === 'valued' ? S.settings.valued_margin : p.tier === 'standard' ? S.settings.standard_margin : '–') + (p.tier !== 'custom' ? '% <span class="meta">tier</span>' : '')}</td>
+      <td>${esc(p.contact_name || '')}${p.contact_email ? `<br><span class="meta">${esc(p.contact_email)}</span>` : ''}</td>
+      <td>${p.return_address ? '✓' : '<span class="err">Missing</span>'}</td><td><span class="pill">${esc(p.status)}</span></td></tr>`).join('')}</table>`
+      : '<p class="empty">No partners yet. Refresh orders or add one.</p>'}</div>`;
+  document.getElementById('add').onclick = () => editPartner({});
+  out.querySelectorAll('[data-i]').forEach(r => r.onclick = () => editPartner(partners[+r.dataset.i]));
+}
+function editPartner(p) {
+  const isNew = !p.name;
+  modal(`<h2>${isNew ? 'Add a partner' : esc(p.name)}</h2>
+    <form id="pf">
+    ${isNew ? `<label>Brand name, exactly as it shows on Collective orders</label><input name="name" required>` : ''}
+    <div class="two"><div><label>Tier</label><select name="tier">${['standard', 'valued', 'custom'].map(t => `<option ${p.tier === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div><label>Agreed margin % (blank uses the tier)</label><input name="margin_pct" type="number" step="0.5" value="${p.margin_pct ?? ''}"></div></div>
+    <div class="two"><div><label>Contact name</label><input name="contact_name" value="${esc(p.contact_name || '')}"></div>
+    <div><label>Contact email</label><input name="contact_email" type="email" value="${esc(p.contact_email || '')}"></div></div>
+    <label>Return address</label><textarea name="return_address">${esc(p.return_address || '')}</textarea>
+    <div class="two"><div><label>Ships to</label><input name="ships_to" placeholder="e.g. US only" value="${esc(p.ships_to || '')}"></div>
+    <div><label>Status</label><select name="status">${['active', 'paused', 'ended'].map(t => `<option ${p.status === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div></div>
+    <label>Product vendor names (comma separated, for orders with several brands)</label><input name="vendors" value="${esc((p.vendors || []).join(', '))}">
+    <label>Notes</label><textarea name="notes">${esc(p.notes || '')}</textarea>
+    <p style="margin-top:14px"><button class="b">Save</button> <button type="button" class="b ghost" onclick="this.closest('dialog').close()">Cancel</button></p></form>`);
+  document.getElementById('pf').onsubmit = async e => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    f.name = isNew ? f.name : p.name;
+    f.vendors = String(f.vendors || '').split(',').map(s => s.trim()).filter(Boolean);
+    try { await call('save_partner', { partner: f }); dlg.close(); toast('Saved'); partners(); } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ---------- Returns ----------
+const RSTAT = [['requested', 'Requested'], ['waiting_on_partner', 'Waiting on partner'], ['label_sent', 'Label sent'], ['in_transit', 'On its way back'], ['received', 'Received'], ['refunded', 'Refunded'], ['closed', 'Closed']];
+async function returns() {
+  const { returns } = await call('returns');
+  const open = returns.filter(r => !['refunded', 'closed'].includes(r.status));
+  out.innerHTML = `<div class="card"><div class="row"><h2>Returns <em>and exchanges</em></h2><button class="b sm" id="addr">Log a return</button></div>
+    <p class="meta">${open.length} open. Ask the partner for their address, send the customer a prepaid label, and track it to the refund.</p>
+    ${returns.length ? `<table><tr><th>Order</th><th>Partner</th><th>Customer</th><th>Type</th><th>Status</th><th>Fee</th><th>Updated</th></tr>
+    ${returns.map((r, i) => `<tr class="click" data-i="${i}"><td>${esc(r.order_name || '')}</td><td>${esc(r.partner || '')}</td><td>${esc(r.customer || '')}</td><td>${esc(r.kind)}</td>
+      <td><span class="pill">${esc((RSTAT.find(s => s[0] === r.status) || [, r.status])[1])}</span></td><td>${r.fee ? $m(r.fee) : ''}</td><td>${day(r.updated_at)}</td></tr>`).join('')}</table>` : '<p class="empty">No returns logged yet.</p>'}</div>`;
+  document.getElementById('addr').onclick = () => editReturn({});
+  out.querySelectorAll('[data-i]').forEach(r => r.onclick = () => editReturn(returns[+r.dataset.i]));
+}
+function editReturn(r) {
+  modal(`<h2>${r.id ? 'Return ' + esc(r.order_name || '') : 'Log a return'}</h2>
+    <form id="rf">
+    <div class="two"><div><label>Order number</label><input name="order_name" value="${esc(r.order_name || '')}" placeholder="#1096"></div>
+    <div><label>&nbsp;</label><button type="button" class="b ghost sm" id="look">Look up order</button></div></div>
+    <p class="meta" id="lk"></p>
+    <div class="two"><div><label>Partner</label><input name="partner" value="${esc(r.partner || '')}"></div>
+    <div><label>Customer</label><input name="customer" value="${esc(r.customer || '')}"></div></div>
+    <label>Items</label><input name="items" value="${esc(r.items || '')}">
+    <div class="two"><div><label>Type</label><select name="kind">${['return', 'exchange'].map(t => `<option ${r.kind === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div><label>Refund to</label><select name="refund_to"><option value="original" ${r.refund_to !== 'store_credit' ? 'selected' : ''}>Original payment</option><option value="store_credit" ${r.refund_to === 'store_credit' ? 'selected' : ''}>Store credit</option></select></div></div>
+    <div class="two"><div><label>Status</label><select name="status">${RSTAT.map(([k, l]) => `<option value="${k}" ${r.status === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    <div><label>Reason</label><input name="reason" value="${esc(r.reason || '')}"></div></div>
+    <div class="two"><div><label>Return fee kept ($, blank uses your default)</label><input name="fee" type="number" step="0.01" value="${r.id ? r.fee : ''}"></div>
+    <div><label>Label cost ($)</label><input name="label_cost" type="number" step="0.01" value="${r.label_cost || ''}"></div></div>
+    <label>Tracking</label><input name="tracking" value="${esc(r.tracking || '')}">
+    <label>Notes</label><textarea name="notes">${esc(r.notes || '')}</textarea>
+    <input type="hidden" name="order_id" value="${esc(r.order_id || '')}">
+    <p style="margin-top:14px"><button class="b">Save</button> <button type="button" class="b ghost" id="ask">Email partner for return address</button> <button type="button" class="b ghost" onclick="this.closest('dialog').close()">Cancel</button></p></form>`);
+  const f = document.getElementById('rf');
+  document.getElementById('look').onclick = async () => {
+    const lk = document.getElementById('lk');
+    try {
+      const { order } = await call('find_order', { name: f.order_name.value });
+      f.order_id.value = order.id; f.order_name.value = order.name;
+      if (order.partners.length === 1) f.partner.value = order.partners[0].partner;
+      lk.textContent = `Placed ${day(order.created_at)} · ` + order.partners.map(p => `${p.partner}: ${p.units} items, ${$m(p.revenue)}`).join(' · ');
+    } catch (e) { lk.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  };
+  document.getElementById('ask').onclick = async () => {
+    const { partners } = await call('partners');
+    const p = partners.find(x => x.name === f.partner.value);
+    if (p?.return_address) { document.getElementById('lk').textContent = `${p.name} return address: ${p.return_address}`; return; }
+    const to = p?.contact_email || '';
+    const subj = `Return for ${f.order_name.value}`;
+    const body = `Hi${p?.contact_name ? ' ' + p.contact_name.split(' ')[0] : ''},\n\nA customer would like to ${f.kind.value === 'exchange' ? 'exchange' : 'return'} ${f.items.value || 'an item'} from order ${f.order_name.value}${f.reason.value ? ` (${f.reason.value})` : ''}. We'll send them a prepaid label. Could you share the return address to use?\n\nThank you!\n${S.name}`;
+    open(`mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`, '_blank');
+    if (f.status.value === 'requested') f.status.value = 'waiting_on_partner';
+  };
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(f));
+    try { await call('save_return', { ret: { ...v, id: r.id } }); dlg.close(); toast('Saved'); S = await call('hello'); show(); } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ---------- Applications ----------
+async function applications() {
+  const { applications } = await call('applications');
+  const link = APPLY + encodeURIComponent(S.settings.slug);
+  out.innerHTML = `<div class="card"><h2>Brands that want <em>to join you</em></h2>
+    <p>Share your partner page so brands can read your requirements and apply. <a href="${link}" target="_blank">${esc(link)}</a> <button class="b ghost sm" id="copy">Copy link</button></p>
+    ${applications.length ? `<table><tr><th>Brand</th><th>Contact</th><th>Category</th><th>Applied</th><th>Status</th></tr>
+    ${applications.map((a, i) => `<tr class="click" data-i="${i}"><td><strong>${esc(a.brand)}</strong>${a.instagram ? `<br><span class="meta">${esc(a.instagram)}</span>` : ''}</td><td>${esc(a.contact_name || '')}<br><span class="meta">${esc(a.email)}</span></td><td>${esc(a.category || '')}</td><td>${day(a.created_at)}</td><td><span class="pill">${esc(a.status)}</span></td></tr>`).join('')}</table>`
+      : '<p class="empty">No applications yet.</p>'}</div>`;
+  document.getElementById('copy').onclick = () => { navigator.clipboard.writeText(link); toast('Link copied'); };
+  out.querySelectorAll('[data-i]').forEach(r => r.onclick = () => viewApp(applications[+r.dataset.i]));
+}
+function viewApp(a) {
+  const site = a.website ? (/^https?:/.test(a.website) ? a.website : 'https://' + a.website) : '';
+  modal(`<h2>${esc(a.brand)}</h2>
+    <div class="kv"><span>Contact</span><span>${esc(a.contact_name || '')} · ${esc(a.email)}</span>
+    <span>Website</span><span>${site ? `<a href="${esc(site)}" target="_blank">${esc(a.website)}</a>` : '–'}</span>
+    <span>Instagram</span><span>${esc(a.instagram || '–')}</span><span>Category</span><span>${esc(a.category || '–')}</span>
+    <span>Ships from</span><span>${esc(a.ships_from || '–')}</span><span>Agreed to terms</span><span>${a.agreed_terms ? 'Yes' : 'No'}</span></div>
+    ${a.message ? `<p>${esc(a.message)}</p>` : ''}
+    <p class="meta">Approving marks it here. Connect with them in the Shopify Collective app to share products.</p>
+    <p><button class="b" data-s="approved">Approve</button> <button class="b ghost" data-s="reviewing">Reviewing</button> <button class="b ghost" data-s="declined">Decline</button>
+    <button class="b ghost" onclick="window.open('mailto:${encodeURIComponent(a.email)}','_blank')">Email</button></p>`);
+  dlgBody.querySelectorAll('[data-s]').forEach(b => b.onclick = async () => { await call('set_application', { id: a.id, status: b.dataset.s }); dlg.close(); S = await call('hello'); show(); });
+}
+
+// ---------- Settings ----------
+async function settings() {
+  const s = S.settings;
+  out.innerHTML = `<form class="card" id="sf"><h2>Your <em>partner terms</em></h2>
+    <div class="two"><div><label>Standard margin %</label><input name="standard_margin" type="number" step="0.5" value="${s.standard_margin}"></div>
+    <div><label>Valued partner margin %</label><input name="valued_margin" type="number" step="0.5" value="${s.valued_margin}"></div></div>
+    <div class="two"><div><label>Return fee kept on refunds to original payment ($)</label><input name="return_fee" type="number" step="0.01" value="${s.return_fee}"></div>
+    <div><label>Return window (days)</label><input name="return_window_days" type="number" value="${s.return_window_days}"></div></div>
+    <div class="two"><div><label>Counts as on time if shipped within (days)</label><input name="fast_ship_days" type="number" step="0.5" value="${s.fast_ship_days}"></div><div></div></div>
+    <h2 style="margin-top:20px">Your <em>partner page</em></h2>
+    <label>Title</label><input name="page_title" value="${esc(s.page_title || '')}">
+    <label>Intro</label><textarea name="page_intro" placeholder="Who you are, who shops with you, and what kind of brands you carry">${esc(s.page_intro || '')}</textarea>
+    <label>Requirements (one per line)</label><textarea name="requirements" style="min-height:120px">${esc((s.requirements || []).join('\n'))}</textarea>
+    <p style="margin-top:14px"><button class="b">Save</button></p></form>
+    <div class="card"><div class="row"><div><h2>Your plan</h2><p class="meta">${esc(S.plan.plan)}${S.plan.test ? ' (test)' : ''} · covers ${S.limit >= 100000 ? 'unlimited' : S.limit} partners. Billed on your Shopify invoice.</p></div><button class="b ghost" id="plans">Change plan</button></div></div>`;
+  document.getElementById('plans').onclick = openPlans;
+  document.getElementById('sf').onsubmit = async e => {
+    e.preventDefault();
+    const v = Object.fromEntries(new FormData(e.target));
+    v.requirements = String(v.requirements || '').split('\n').map(x => x.trim()).filter(Boolean);
+    try { await call('save_settings', { settings: v }); S = await call('hello'); toast('Saved'); } catch (err) { toast(err.message, true); }
+  };
+}
+
+function openPlans() { open(`https://admin.shopify.com/store/${encodeURIComponent(S.shop.replace('.myshopify.com', ''))}/charges/${APP_HANDLE}/pricing_plans`, '_top'); }
+function modal(html) { dlgBody.innerHTML = html; dlg.showModal(); }
+function head() {
+  document.getElementById('sub').textContent = `${S.name} · ${S.synced ? 'orders refreshed ' + new Date(S.synced).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'not refreshed yet'}`;
+}
+document.getElementById('syncBtn').onclick = runSync;
+call('hello').then(s => { S = s; head(); show(); }).catch(fail);
+})();
+</script>
+</body>
+</html>

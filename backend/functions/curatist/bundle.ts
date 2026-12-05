@@ -1,8 +1,8 @@
 // Single-file build of index.ts + logic.ts for the Supabase dashboard editor. Regenerate after edits.
 // The Curatist (working name) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
 // Secrets: CURATIST_CLIENT_ID, CURATIST_CLIENT_SECRET (from the app in the Dev Dashboard).
-// Optional: CURATIST_PRIVATE_CLIENT_ID, CURATIST_PRIVATE_CLIENT_SECRET for a custom-distribution copy
-// (e.g. for Elise Galleria) that can read orders before App Store review. Private installs get the Pro limit.
+// Optional: CURATIST_PRIVATE_CLIENT_ID[_2|_3] + CURATIST_PRIVATE_CLIENT_SECRET[_2|_3] for custom-distribution copies
+// (Fur Elise = no suffix, Elise Galleria = _2) that can read orders before App Store review. Private installs get the Pro limit.
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 //
 // Three ways in:
@@ -250,8 +250,10 @@ const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
 type App = { id: string; secret: string; private: boolean };
 const APPS: App[] = [{ id: CLIENT_ID, secret: SECRET, private: false }];
-if (Deno.env.get("CURATIST_PRIVATE_CLIENT_ID") && Deno.env.get("CURATIST_PRIVATE_CLIENT_SECRET"))
-  APPS.push({ id: Deno.env.get("CURATIST_PRIVATE_CLIENT_ID")!, secret: Deno.env.get("CURATIST_PRIVATE_CLIENT_SECRET")!, private: true });
+for (const sfx of ["", "_2", "_3"]) {
+  const id = Deno.env.get(`CURATIST_PRIVATE_CLIENT_ID${sfx}`), secret = Deno.env.get(`CURATIST_PRIVATE_CLIENT_SECRET${sfx}`);
+  if (id && secret) APPS.push({ id, secret, private: true });
+}
 const API = "2026-10";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 
