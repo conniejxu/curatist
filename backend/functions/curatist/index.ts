@@ -1,5 +1,7 @@
 // The Curatist (working name) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
 // Secrets: CURATIST_CLIENT_ID, CURATIST_CLIENT_SECRET (from the app in the Dev Dashboard).
+// Optional: CURATIST_PRIVATE_CLIENT_ID, CURATIST_PRIVATE_CLIENT_SECRET for a custom-distribution copy
+// (e.g. for Elise Galleria) that can read orders before App Store review. Private installs get the Pro limit.
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 //
 // Three ways in:
@@ -12,6 +14,10 @@ import { parseOrder, scorecards, type OrderLine } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
+type App = { id: string; secret: string; private: boolean };
+const APPS: App[] = [{ id: CLIENT_ID, secret: SECRET, private: false }];
+if (Deno.env.get("CURATIST_PRIVATE_CLIENT_ID") && Deno.env.get("CURATIST_PRIVATE_CLIENT_SECRET"))
+  APPS.push({ id: Deno.env.get("CURATIST_PRIVATE_CLIENT_ID")!, secret: Deno.env.get("CURATIST_PRIVATE_CLIENT_SECRET")!, private: true });
 const API = "2026-10";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 
@@ -42,28 +48,29 @@ function safeEqual(a: string, b: string) {
 }
 
 // App Bridge session token (HS256, signed with the app secret).
-async function verifySessionToken(token: string): Promise<string> {
+async function verifySessionToken(token: string): Promise<{ shop: string; app: App }> {
   const [h, p, s] = token.split(".");
   if (!h || !p || !s) throw new Error("Bad session token");
-  const expect = b64url(await hmac(`${h}.${p}`));
-  if (!safeEqual(expect, s)) throw new Error("Bad session token");
   const claims = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/")));
+  const app = APPS.find((a) => a.id === claims.aud);
+  if (!app) throw new Error("Wrong app");
+  const expect = b64url(await hmac(`${h}.${p}`, app.secret));
+  if (!safeEqual(expect, s)) throw new Error("Bad session token");
   const now = Math.floor(Date.now() / 1000);
-  if (claims.aud !== CLIENT_ID) throw new Error("Wrong app");
   if (claims.exp < now - 5 || claims.nbf > now + 5) throw new Error("Session expired, reload the page");
   const shop = new URL(claims.dest).hostname;
   if (!/^[a-z0-9-]+\.myshopify\.com$/.test(shop)) throw new Error("Bad shop");
-  return shop;
+  return { shop, app };
 }
 
 // ---------- Shopify helpers ----------
-async function exchangeToken(shop: string, sessionToken: string) {
+async function exchangeToken(shop: string, sessionToken: string, app: App) {
   const r = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({
-      client_id: CLIENT_ID,
-      client_secret: SECRET,
+      client_id: app.id,
+      client_secret: app.secret,
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
       subject_token: sessionToken,
       subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
@@ -147,7 +154,8 @@ async function sync(shop: string, token: string, days = 60) {
   return { orders, lines: saved };
 }
 
-async function currentPlan(shop: string, token: string) {
+async function currentPlan(shop: string, token: string, app: App) {
+  if (app.private) return { plan: "pro", status: "ACTIVE", test: false };
   try {
     const d: any = await gql(shop, token, `{ currentAppInstallation { activeSubscriptions { name status test } } }`);
     const s = d.currentAppInstallation.activeSubscriptions?.[0];
@@ -176,7 +184,9 @@ async function registerWebhooks(shop: string, token: string) {
 async function webhook(req: Request) {
   const raw = new Uint8Array(await req.arrayBuffer()) as Uint8Array<ArrayBuffer>;
   const given = req.headers.get("x-shopify-hmac-sha256") ?? "";
-  if (!safeEqual(b64(await hmac(raw)), given)) return new Response("unauthorized", { status: 401 });
+  let ok = false;
+  for (const a of APPS) if (safeEqual(b64(await hmac(raw, a.secret)), given)) ok = true;
+  if (!ok) return new Response("unauthorized", { status: 401 });
   const topic = req.headers.get("x-shopify-topic") ?? "";
   const shop = req.headers.get("x-shopify-shop-domain") ?? "";
   const body = JSON.parse(new TextDecoder().decode(raw));
@@ -239,10 +249,10 @@ Deno.serve(async (req) => {
 
     // ----- embedded admin (App Bridge token) -----
     const sessionToken = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const shop = await verifySessionToken(sessionToken);
+    const { shop, app } = await verifySessionToken(sessionToken);
     let s = await loadShop(shop);
     if (!s?.access_token) {
-      const t = await exchangeToken(shop, sessionToken);
+      const t = await exchangeToken(shop, sessionToken, app);
       const info: any = await gql(shop, t.access_token, `{ shop { name email } }`);
       await db.from("curatist_shops").upsert({ shop, access_token: t.access_token, scope: t.scope, name: info.shop.name,
         email: info.shop.email, uninstalled_at: null, installed_at: new Date().toISOString() });
@@ -261,7 +271,7 @@ Deno.serve(async (req) => {
 
     switch (action) {
       case "hello": {
-        const plan = await currentPlan(shop, token);
+        const plan = await currentPlan(shop, token, app);
         await db.from("curatist_shops").update({ plan: plan.plan, plan_status: plan.status }).eq("shop", shop);
         const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
