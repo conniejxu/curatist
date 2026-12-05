@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Become a partner brand</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;1,6..72,400&family=Montserrat:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f8f4ee;--card:#fffdf9;--ink:#1f3d3a;--text:#2b2622;--mute:#857b72;--line:#e9e1d6;--bad:#a3362c}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 Montserrat,-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:680px;margin:0 auto;padding:44px 18px 70px}
+h1{font:400 42px/1.05 Newsreader,serif;color:var(--ink);margin:0 0 10px;letter-spacing:-.01em;text-wrap:balance}
+h1 em,h2 em{font-style:italic}
+h2{font:400 26px/1.15 Newsreader,serif;color:var(--ink);margin:0 0 8px}
+p{margin:0 0 12px;text-wrap:pretty}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;margin:0 0 16px}
+ul{margin:6px 0 0;padding-left:20px}li{margin:6px 0}
+label{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}
+input,textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fff}
+textarea{min-height:90px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.check{display:flex;gap:10px;align-items:flex-start;font-weight:400;font-size:14px}
+.check input{width:auto;margin-top:4px}
+.b{font:inherit;font-weight:600;border-radius:999px;padding:12px 22px;border:0;background:var(--ink);color:#fffdf9;cursor:pointer;margin-top:16px}
+.b:disabled{opacity:.5}
+.meta{color:var(--mute);font-size:13px}
+.err{color:var(--bad)}
+.hp{position:absolute;left:-9999px}
+.foot{text-align:center;color:var(--mute);font-size:12px;margin-top:26px}
+@media(max-width:600px){.two{grid-template-columns:1fr}h1{font-size:34px}}
+</style>
+</head>
+<body>
+<main id="m"><p class="meta">Loading…</p></main>
+<script>
+(() => {
+const FN = 'https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist';
+const slug = new URLSearchParams(location.search).get('s') || '';
+const m = document.getElementById('m');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const post = async body => {
+  const r = await fetch(FN, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || 'Something went wrong. Try again.');
+  return j;
+};
+const titleHtml = t => { const w = esc(t).split(' '); return w.length > 2 ? w.slice(0, -2).join(' ') + ' <em>' + w.slice(-2).join(' ') + '</em>' : esc(t); };
+
+post({ action: 'page', slug }).then(p => {
+  document.title = p.title || `Partner with ${p.store}`;
+  m.innerHTML = `
+  <h1>${titleHtml(p.title || `Partner with ${p.store}`)}</h1>
+  ${p.intro ? `<p>${esc(p.intro)}</p>` : `<p>${esc(p.store)} carries a curated set of independent brands through Shopify Collective. You keep your products and inventory in your own store, and we sell them to our customers.</p>`}
+  <div class="card"><h2>How it <em>works</em></h2>
+    <ul><li>We connect through Shopify Collective. You ship orders straight to our customers from your own store.</li>
+    <li>Our standard margin is ${esc(p.standard_margin)}% of retail${p.valued_margin != null && p.valued_margin !== p.standard_margin ? `, or ${esc(p.valued_margin)}% for long-term partners` : ''}.</li>
+    <li>Returns are accepted within ${esc(p.return_window_days)} days of delivery. We send the customer a prepaid label and ask you for your return address.</li></ul></div>
+  ${(p.requirements || []).length ? `<div class="card"><h2>What we <em>look for</em></h2><ul>${p.requirements.map(r => `<li>${esc(r)}</li>`).join('')}</ul></div>` : ''}
+  <form class="card" id="f"><h2>Apply to <em>join us</em></h2>
+    <div class="two"><div><label>Brand name</label><input name="brand" required maxlength="120"></div>
+    <div><label>Your name</label><input name="contact_name" maxlength="120"></div></div>
+    <div class="two"><div><label>Email</label><input name="email" type="email" required maxlength="200"></div>
+    <div><label>Website</label><input name="website" maxlength="300" placeholder="yourbrand.com"></div></div>
+    <div class="two"><div><label>Instagram</label><input name="instagram" maxlength="80" placeholder="@yourbrand"></div>
+    <div><label>What you make</label><input name="category" maxlength="120" placeholder="e.g. harnesses, cat toys"></div></div>
+    <label>Where you ship from</label><input name="ships_from" maxlength="120" placeholder="City, state">
+    <label>Anything else we should know</label><textarea name="message" maxlength="2000"></textarea>
+    <input class="hp" name="website_url_confirm" tabindex="-1" autocomplete="off">
+    <label class="check"><input type="checkbox" name="agreed_terms"> I've read the terms above and my brand can meet them.</label>
+    <button class="b" id="go">Send application</button><p class="meta" id="msg"></p></form>
+  <p class="foot">Powered by The Curatist</p>`;
+  const f = document.getElementById('f');
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const go = document.getElementById('go'), msg = document.getElementById('msg');
+    const v = Object.fromEntries(new FormData(f));
+    go.disabled = true; msg.textContent = '';
+    try {
+      await post({ action: 'apply', slug, website_url_confirm: v.website_url_confirm, application: { ...v, agreed_terms: !!v.agreed_terms } });
+      f.innerHTML = `<h2>Thank you, <em>we got it</em></h2><p>${esc(p.store)} will review your brand and reply by email.</p>`;
+    } catch (err) { msg.innerHTML = `<span class="err">${esc(err.message)}</span>`; go.disabled = false; }
+  };
+}).catch(e => { m.innerHTML = `<h1>Page <em>not found</em></h1><p class="meta">${esc(e.message)}</p>`; });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+// Run: node --experimental-strip-types test/logic.test.ts  (Node 22+)
+import { parseOrder, scorecards } from "../logic.ts";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+// 1) Real Fur Elise Pets orders (retailer of Elise Galleria via Collective), pulled Dec 5, 2026.
+const real = JSON.parse(readFileSync(new URL("./fur-elise-collective-orders.json", import.meta.url), "utf8"));
+const lines = real.flatMap((o: any) => parseOrder(o));
+assert.equal(lines.length, real.length, "one line per single-supplier order");
+assert.ok(lines.every((l: any) => l.partner === "Elise Galleria"));
+const o1096 = lines.find((l: any) => l.order_name === "#1096");
+assert.equal(o1096.units, 6);
+assert.equal(o1096.revenue, 174.5);
+assert.equal(o1096.cost, 15.75 + 28 + 19.6 * 4);
+assert.equal(o1096.partner_shipping, 15);
+assert.equal(o1096.supplier_order, "2591");
+const o1089 = lines.find((l: any) => l.order_name === "#1089");
+assert.equal(o1089.refunded, 147.25);
+assert.equal(o1089.fulfilled_at, "2026-09-07T17:34:16Z", "earliest fulfillment wins");
+const o1093 = lines.find((l: any) => l.order_name === "#1093");
+assert.ok(o1093.cancelled_at);
+
+// 2) Multi-supplier order with the merchant's own item, matched by fulfillment-order location.
+const multi = {
+  id: "gid://shopify/Order/1", name: "#2001", createdAt: "2026-12-01T10:00:00Z", cancelledAt: null,
+  tags: ["Shopify Collective", "Moko", "Pruff"], displayFulfillmentStatus: "PARTIALLY_FULFILLED",
+  customAttributes: [
+    { key: "Moko orders", value: "501" }, { key: "Moko shipping cost to this zone", value: "$6.00" },
+    { key: "Pruff orders", value: "77" }, { key: "Pruff shipping cost to this zone", value: "$0.00" },
+  ],
+  lineItems: { nodes: [
+    { id: "L1", vendor: "Moko Pet", quantity: 1, originalTotalSet: { shopMoney: { amount: "40" } }, discountAllocations: [], variant: { inventoryItem: { unitCost: { amount: "28" } } } },
+    { id: "L2", vendor: "PRUFF", quantity: 2, originalTotalSet: { shopMoney: { amount: "30" } }, discountAllocations: [{ allocatedAmountSet: { shopMoney: { amount: "3" } } }], variant: { inventoryItem: { unitCost: { amount: "10" } } } },
+    { id: "L3", vendor: "Fur Elise Pets", quantity: 1, originalTotalSet: { shopMoney: { amount: "20" } }, discountAllocations: [], variant: { inventoryItem: { unitCost: { amount: "7" } } } },
+  ] },
+  fulfillmentOrders: { nodes: [
+    { assignedLocation: { name: "Moko" }, lineItems: { nodes: [{ lineItem: { id: "L1" } }] } },
+    { assignedLocation: { name: "Pruff" }, lineItems: { nodes: [{ lineItem: { id: "L2" } }] } },
+    { assignedLocation: { name: "Chicago" }, lineItems: { nodes: [{ lineItem: { id: "L3" } }] } },
+  ] },
+  fulfillments: [{ createdAt: "2026-12-02T10:00:00Z", status: "SUCCESS", fulfillmentLineItems: { nodes: [{ lineItem: { id: "L1" } }] } }],
+  refunds: [],
+};
+const m = parseOrder(multi);
+assert.equal(m.length, 2, "own item is left out");
+const moko = m.find((l) => l.partner === "Moko")!, pruff = m.find((l) => l.partner === "Pruff")!;
+assert.deepEqual([moko.revenue, moko.cost, moko.partner_shipping, moko.fulfilled_at], [40, 28, 6, "2026-12-02T10:00:00Z"]);
+assert.deepEqual([pruff.revenue, pruff.cost, pruff.units, pruff.fulfilled_at], [27, 20, 2, null]);
+
+// 3) Untagged order is ignored; tagged order with no attributes uses known partner tags.
+assert.equal(parseOrder({ ...multi, tags: ["Moko"] }).length, 0);
+const early = parseOrder({ ...multi, customAttributes: [], fulfillmentOrders: { nodes: [] } }, { "moko pet": "Moko", pruff: "Pruff" }, ["Moko", "Pruff"]);
+assert.deepEqual(early.map((l) => l.partner).sort(), ["Moko", "Pruff"]);
+
+// 4) Scorecards on the real orders.
+const cards = scorecards(lines, [{ name: "Elise Galleria", tier: "custom", margin_pct: 0, status: "active" }], [], { fast_ship_days: 3 }, Date.parse("2026-12-05T22:00:00Z"));
+const eg = cards[0];
+console.log(JSON.stringify(eg, null, 2));
+assert.equal(eg.partner, "Elise Galleria");
+assert.ok(eg.grade !== "New");
+assert.ok(eg.flags.includes("No return address on file"));
+console.log("all tests passed");
