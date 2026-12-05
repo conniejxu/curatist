@@ -1,0 +1,591 @@
+// Single-file build of index.ts + logic.ts for the Supabase dashboard editor. Regenerate after edits.
+// The Curatist (working name) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
+// Secrets: CURATIST_CLIENT_ID, CURATIST_CLIENT_SECRET (from the app in the Dev Dashboard).
+// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
+//
+// Three ways in:
+//   1. Embedded admin page: POST {action, ...} with "Authorization: Bearer <App Bridge id token>".
+//   2. Public partner page: POST {action: "page" | "apply", slug, ...} with no token.
+//   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
+
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+// ===== logic.ts (inlined for the dashboard editor) =====
+// Pure logic for The Curatist: turning Collective orders into per-partner lines, and lines into scorecards.
+// No network or database here, so it can be tested on its own (see test/logic.test.ts).
+
+export type OrderLine = {
+  order_id: string;
+  order_name: string;
+  partner: string;
+  supplier_order: string | null;
+  created_at: string;
+  fulfilled_at: string | null;
+  cancelled_at: string | null;
+  units: number;
+  revenue: number;
+  cost: number;
+  partner_shipping: number;
+  refunded: number;
+  fulfillment_status: string;
+};
+
+const money = (v: unknown) => {
+  const n = parseFloat(String(v ?? "0").replace(/[^0-9.\-]/g, ""));
+  return isFinite(n) ? n : 0;
+};
+const round = (n: number) => Math.round(n * 100) / 100;
+
+// Collective writes two order attributes per supplier on the retailer's order:
+//   "<Supplier> orders" = the supplier's order number
+//   "<Supplier> shipping cost to this zone" = what the supplier charges you for shipping
+// It also tags the order "Shopify Collective" plus the supplier's name.
+export function suppliersOf(order: any): { name: string; supplierOrder: string | null; shipping: number }[] {
+  const attrs: { key: string; value: string }[] = order.customAttributes ?? [];
+  const out = new Map<string, { name: string; supplierOrder: string | null; shipping: number }>();
+  for (const a of attrs) {
+    const k = String(a.key ?? "");
+    if (k.startsWith("_")) continue;
+    let m = k.match(/^(.+) orders$/);
+    if (m) {
+      const e = out.get(m[1]) ?? { name: m[1], supplierOrder: null, shipping: 0 };
+      e.supplierOrder = a.value;
+      out.set(m[1], e);
+      continue;
+    }
+    m = k.match(/^(.+) shipping cost to this zone$/);
+    if (m) {
+      const e = out.get(m[1]) ?? { name: m[1], supplierOrder: null, shipping: 0 };
+      e.shipping = money(a.value);
+      out.set(m[1], e);
+    }
+  }
+  return [...out.values()];
+}
+
+// vendorMap: lowercased product vendor -> partner name (set by the merchant on the partner page).
+// knownPartners: partner names already saved, used when an order is tagged but Collective hasn't written attributes yet.
+export function parseOrder(order: any, vendorMap: Record<string, string> = {}, knownPartners: string[] = []): OrderLine[] {
+  const tags: string[] = Array.isArray(order.tags) ? order.tags : String(order.tags ?? "").split(",").map((t) => t.trim());
+  if (!tags.includes("Shopify Collective")) return [];
+
+  let sups = suppliersOf(order);
+  if (!sups.length) {
+    const known = new Set(knownPartners);
+    sups = tags.filter((t) => known.has(t)).map((name) => ({ name, supplierOrder: null, shipping: 0 }));
+  }
+  if (!sups.length) return [];
+  const supNames = new Set(sups.map((s) => s.name));
+
+  // Which partner does each line item belong to?
+  // 1) the fulfillment order's assigned location (Collective names it after the supplier)
+  // 2) the vendor map the merchant set
+  // 3) a vendor that matches the supplier name
+  // 4) only one supplier on the order: every item that isn't clearly the merchant's own goes to it
+  const byLocation = new Map<string, string>();
+  for (const fo of order.fulfillmentOrders?.nodes ?? []) {
+    const loc = fo.assignedLocation?.name;
+    if (!loc || !supNames.has(loc)) continue;
+    for (const li of fo.lineItems?.nodes ?? []) if (li.lineItem?.id) byLocation.set(li.lineItem.id, loc);
+  }
+  const ownerOf = (li: any): string | null => {
+    if (byLocation.has(li.id)) return byLocation.get(li.id)!;
+    const v = String(li.vendor ?? "").toLowerCase();
+    if (vendorMap[v] && supNames.has(vendorMap[v])) return vendorMap[v];
+    for (const n of supNames) if (n.toLowerCase() === v) return n;
+    if (sups.length === 1 && byLocation.size === 0) return sups[0].name;
+    return null;
+  };
+
+  const fulfilledAt = new Map<string, string>(); // line item id -> first fulfillment time
+  for (const f of order.fulfillments ?? []) {
+    if (f.status && !["SUCCESS", "success"].includes(f.status)) continue;
+    for (const n of f.fulfillmentLineItems?.nodes ?? []) {
+      const id = n.lineItem?.id;
+      if (!id) continue;
+      const prev = fulfilledAt.get(id);
+      if (!prev || f.createdAt < prev) fulfilledAt.set(id, f.createdAt);
+    }
+  }
+  const anyFulfillment = (order.fulfillments ?? []).filter((f: any) => !f.status || ["SUCCESS", "success"].includes(f.status))
+    .map((f: any) => f.createdAt).sort()[0] ?? null;
+
+  const refundedBy = new Map<string, number>();
+  for (const r of order.refunds ?? []) for (const n of r.refundLineItems?.nodes ?? []) {
+    const id = n.lineItem?.id;
+    if (id) refundedBy.set(id, (refundedBy.get(id) ?? 0) + money(n.subtotalSet?.shopMoney?.amount));
+  }
+
+  const lines = new Map<string, OrderLine>();
+  const lineFor = (name: string) => {
+    if (!lines.has(name)) {
+      const s = sups.find((x) => x.name === name);
+      lines.set(name, {
+        order_id: order.id, order_name: order.name, partner: name, supplier_order: s?.supplierOrder ?? null,
+        created_at: order.createdAt, fulfilled_at: null, cancelled_at: order.cancelledAt ?? null,
+        units: 0, revenue: 0, cost: 0, partner_shipping: s?.shipping ?? 0, refunded: 0,
+        fulfillment_status: order.displayFulfillmentStatus ?? "",
+      });
+    }
+    return lines.get(name)!;
+  };
+
+  const firstFulfillByPartner = new Map<string, string>();
+  for (const li of order.lineItems?.nodes ?? []) {
+    const owner = ownerOf(li);
+    if (!owner) continue;
+    const l = lineFor(owner);
+    const qty = Number(li.quantity ?? 0);
+    const disc = (li.discountAllocations ?? []).reduce((a: number, d: any) => a + money(d.allocatedAmountSet?.shopMoney?.amount), 0);
+    l.units += qty;
+    l.revenue += money(li.originalTotalSet?.shopMoney?.amount) - disc;
+    l.cost += money(li.variant?.inventoryItem?.unitCost?.amount) * qty;
+    l.refunded += refundedBy.get(li.id) ?? 0;
+    const f = fulfilledAt.get(li.id);
+    if (f) {
+      const prev = firstFulfillByPartner.get(owner);
+      if (!prev || f < prev) firstFulfillByPartner.set(owner, f);
+    }
+  }
+  // Older API versions don't list fulfillment line items: fall back to the order's first fulfillment.
+  for (const l of lines.values()) {
+    l.fulfilled_at = firstFulfillByPartner.get(l.partner) ?? (fulfilledAt.size === 0 ? anyFulfillment : null);
+    l.revenue = round(l.revenue);
+    l.cost = round(l.cost);
+    l.refunded = round(l.refunded);
+  }
+  // A supplier listed on the order with no matching items still gets a line, so shipping and timing count.
+  for (const s of sups) lineFor(s.name);
+  return [...lines.values()];
+}
+
+export type Card = {
+  partner: string;
+  tier: string;
+  status: string;
+  orders: number;
+  units: number;
+  revenue: number;
+  cost: number;
+  partner_shipping: number;
+  refunded: number;
+  return_costs: number;
+  profit: number;
+  margin_pct: number | null;
+  agreed_margin: number | null;
+  margin_gap: number | null;     // actual minus agreed, in points
+  avg_ship_days: number | null;
+  on_time_pct: number | null;
+  late_open: number;             // unshipped past the on-time window
+  cancel_pct: number;
+  refund_pct: number;
+  returns: number;
+  grade: string;                 // A, B, C, D, or New
+  score: number | null;
+  flags: string[];
+};
+
+export function scorecards(lines: any[], partners: any[], returns: any[], settings: any, now: number): Card[] {
+  const fast = Number(settings.fast_ship_days ?? 3);
+  const tierDefault = (t: string) => (t === "valued" ? Number(settings.valued_margin ?? 25) : Number(settings.standard_margin ?? 30));
+  const byName = new Map<string, any>(partners.map((p) => [p.name, p]));
+  const names = new Set<string>([...partners.map((p) => p.name), ...lines.map((l) => l.partner)]);
+  names.delete("Unassigned");
+  const cards: Card[] = [];
+
+  for (const name of names) {
+    const p = byName.get(name) ?? { tier: "standard", status: "active" };
+    const L = lines.filter((l) => l.partner === name);
+    const R = returns.filter((r) => r.partner === name);
+    const live = L.filter((l) => !l.cancelled_at);
+    const sum = (arr: any[], k: string) => arr.reduce((a, x) => a + Number(x[k] ?? 0), 0);
+    const revenue = sum(live, "revenue"), cost = sum(live, "cost"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
+    const returnCosts = R.reduce((a, r) => a + Number(r.label_cost ?? 0) - Number(r.fee ?? 0), 0);
+    const profit = revenue - refunded - cost - ship - returnCosts;
+    const margin = revenue > 0 ? ((revenue - cost) / revenue) * 100 : null;
+    const agreed = p.margin_pct != null ? Number(p.margin_pct) : (p.tier === "custom" ? null : tierDefault(p.tier ?? "standard"));
+
+    const shipped = live.filter((l) => l.fulfilled_at);
+    const days = shipped.map((l) => (Date.parse(l.fulfilled_at) - Date.parse(l.created_at)) / 864e5).filter((d) => d >= 0);
+    const avg = days.length ? days.reduce((a, b) => a + b, 0) / days.length : null;
+    const onTime = days.length ? (days.filter((d) => d <= fast).length / days.length) * 100 : null;
+    const lateOpen = live.filter((l) => !l.fulfilled_at && (now - Date.parse(l.created_at)) / 864e5 > fast).length;
+    const cancelPct = L.length ? (L.filter((l) => l.cancelled_at).length / L.length) * 100 : 0;
+    const refundPct = live.length ? (live.filter((l) => Number(l.refunded) > 0).length / live.length) * 100 : 0;
+
+    let score: number | null = null, grade = "New";
+    if (L.length >= 3) {
+      const ot = onTime ?? 100;
+      const lateRate = live.length ? (lateOpen / live.length) * 100 : 0;
+      score = Math.round(ot * 0.5 + (100 - Math.min(cancelPct * 5, 100)) * 0.2 + (100 - Math.min(refundPct * 4, 100)) * 0.15 + (100 - Math.min(lateRate * 5, 100)) * 0.15);
+      grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : "D";
+    }
+
+    const flags: string[] = [];
+    if (lateOpen) flags.push(`${lateOpen} order${lateOpen > 1 ? "s" : ""} not shipped after ${fast} days`);
+    if (margin != null && agreed != null && margin < agreed - 1) flags.push(`Margin ${margin.toFixed(0)}% is below the agreed ${agreed}%`);
+    if (L.length >= 5 && cancelPct >= 10) flags.push(`${cancelPct.toFixed(0)}% of orders cancelled`);
+    if (live.length >= 5 && refundPct >= 10) flags.push(`${refundPct.toFixed(0)}% of orders refunded`);
+    if (profit < 0 && live.length) flags.push("Losing money after shipping and returns");
+    if (!p.return_address) flags.push("No return address on file");
+
+    cards.push({
+      partner: name, tier: p.tier ?? "standard", status: p.status ?? "active",
+      orders: live.length, units: sum(live, "units"), revenue: round(revenue), cost: round(cost), partner_shipping: round(ship),
+      refunded: round(refunded), return_costs: round(returnCosts), profit: round(profit),
+      margin_pct: margin == null ? null : round(margin), agreed_margin: agreed,
+      margin_gap: margin != null && agreed != null ? round(margin - agreed) : null,
+      avg_ship_days: avg == null ? null : round(avg), on_time_pct: onTime == null ? null : Math.round(onTime),
+      late_open: lateOpen, cancel_pct: Math.round(cancelPct), refund_pct: Math.round(refundPct), returns: R.length,
+      grade, score, flags,
+    });
+  }
+  return cards.sort((a, b) => b.revenue - a.revenue);
+}
+
+// ===== end logic.ts =====
+
+const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
+const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
+const API = "2026-10";
+const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+
+const PLAN_LIMITS: Record<string, number> = { free: 3, starter: 15, growth: 50, pro: 100000 };
+
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
+const fail = (msg: string, status = 400) => json({ error: msg }, status);
+
+// ---------- crypto helpers ----------
+const enc = new TextEncoder();
+async function hmac(data: string | Uint8Array<ArrayBuffer>, key = SECRET) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, typeof data === "string" ? enc.encode(data) : data));
+}
+const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
+const b64url = (u: Uint8Array) => b64(u).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function safeEqual(a: string, b: string) {
+  if (a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+// App Bridge session token (HS256, signed with the app secret).
+async function verifySessionToken(token: string): Promise<string> {
+  const [h, p, s] = token.split(".");
+  if (!h || !p || !s) throw new Error("Bad session token");
+  const expect = b64url(await hmac(`${h}.${p}`));
+  if (!safeEqual(expect, s)) throw new Error("Bad session token");
+  const claims = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/")));
+  const now = Math.floor(Date.now() / 1000);
+  if (claims.aud !== CLIENT_ID) throw new Error("Wrong app");
+  if (claims.exp < now - 5 || claims.nbf > now + 5) throw new Error("Session expired, reload the page");
+  const shop = new URL(claims.dest).hostname;
+  if (!/^[a-z0-9-]+\.myshopify\.com$/.test(shop)) throw new Error("Bad shop");
+  return shop;
+}
+
+// ---------- Shopify helpers ----------
+async function exchangeToken(shop: string, sessionToken: string) {
+  const r = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      client_id: CLIENT_ID,
+      client_secret: SECRET,
+      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+      subject_token: sessionToken,
+      subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+      requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token",
+    }),
+  });
+  if (!r.ok) throw new Error("Couldn't connect to your store. Reload to try again.");
+  return await r.json() as { access_token: string; scope: string };
+}
+
+async function gql(shop: string, token: string, query: string, variables: Record<string, unknown> = {}) {
+  const r = await fetch(`https://${shop}/admin/api/${API}/graphql.json`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": token },
+    body: JSON.stringify({ query, variables }),
+  });
+  const j = await r.json();
+  if (j.errors) throw new Error(typeof j.errors === "string" ? j.errors : j.errors.map((e: any) => e.message).join("; "));
+  return j.data;
+}
+
+const ORDER_FIELDS = `
+  id name createdAt cancelledAt tags displayFulfillmentStatus
+  customAttributes { key value }
+  lineItems(first: 100) { nodes {
+    id vendor quantity
+    originalTotalSet { shopMoney { amount } }
+    discountAllocations { allocatedAmountSet { shopMoney { amount } } }
+    variant { inventoryItem { unitCost { amount } } }
+  } }
+  fulfillmentOrders(first: 20) { nodes {
+    assignedLocation { name }
+    lineItems(first: 100) { nodes { lineItem { id } } }
+  } }
+  fulfillments(first: 20) { createdAt status fulfillmentLineItems(first: 100) { nodes { lineItem { id } } } }
+  refunds(first: 20) { refundLineItems(first: 100) { nodes { lineItem { id } subtotalSet { shopMoney { amount } } } } }
+`;
+
+async function loadShop(shop: string) {
+  const { data } = await db.from("curatist_shops").select("*").eq("shop", shop).maybeSingle();
+  return data;
+}
+
+async function partnerVendors(shop: string) {
+  const { data } = await db.from("curatist_partners").select("name,vendors").eq("shop", shop);
+  const map: Record<string, string> = {};
+  for (const p of data ?? []) for (const v of p.vendors ?? []) map[v.toLowerCase()] = p.name;
+  return { map, names: (data ?? []).map((p: any) => p.name as string) };
+}
+
+async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }) {
+  const lines: OrderLine[] = parseOrder(order, vend.map, vend.names);
+  if (!lines.length) return 0;
+  const rows = lines.map((l) => ({ shop, ...l, updated_at: new Date().toISOString() }));
+  const { error } = await db.from("curatist_order_lines").upsert(rows, { onConflict: "shop,order_id,partner" });
+  if (error) throw error;
+  // New partner names seen on orders get a partner row with defaults, so they show up right away.
+  const known = new Set(vend.names);
+  const fresh = [...new Set(lines.map((l) => l.partner))].filter((n) => n !== "Unassigned" && !known.has(n));
+  if (fresh.length) {
+    await db.from("curatist_partners").upsert(fresh.map((name) => ({ shop, name })), { onConflict: "shop,name", ignoreDuplicates: true });
+    fresh.forEach((n) => { known.add(n); vend.names.push(n); });
+  }
+  return lines.length;
+}
+
+async function sync(shop: string, token: string, days = 60) {
+  const since = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+  const vend = await partnerVendors(shop);
+  let after: string | null = null, pages = 0, saved = 0, orders = 0;
+  do {
+    const d: any = await gql(shop, token, `query($after: String, $q: String) {
+      orders(first: 50, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
+        pageInfo { hasNextPage endCursor } nodes { ${ORDER_FIELDS} } } }`,
+      { after, q: `tag:'Shopify Collective' created_at:>=${since}` });
+    for (const o of d.orders.nodes) { orders++; saved += await saveOrder(shop, o, vend); }
+    after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
+    pages++;
+  } while (after && pages < 30);
+  await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
+  return { orders, lines: saved };
+}
+
+async function currentPlan(shop: string, token: string) {
+  try {
+    const d: any = await gql(shop, token, `{ currentAppInstallation { activeSubscriptions { name status test } } }`);
+    const s = d.currentAppInstallation.activeSubscriptions?.[0];
+    const plan = s ? String(s.name).toLowerCase() : "free";
+    return { plan: PLAN_LIMITS[plan] ? plan : "free", status: s?.status ?? "ACTIVE", test: !!s?.test };
+  } catch { return { plan: "free", status: "ACTIVE", test: false }; }
+}
+
+function slugify(s: string) {
+  return s.toLowerCase().replace(/\.myshopify\.com$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
+}
+
+// ---------- webhooks ----------
+async function webhook(req: Request) {
+  const raw = new Uint8Array(await req.arrayBuffer()) as Uint8Array<ArrayBuffer>;
+  const given = req.headers.get("x-shopify-hmac-sha256") ?? "";
+  if (!safeEqual(b64(await hmac(raw)), given)) return new Response("unauthorized", { status: 401 });
+  const topic = req.headers.get("x-shopify-topic") ?? "";
+  const shop = req.headers.get("x-shopify-shop-domain") ?? "";
+  const body = JSON.parse(new TextDecoder().decode(raw));
+  const s = await loadShop(shop);
+
+  if (topic === "app/uninstalled") {
+    await db.from("curatist_shops").update({ access_token: null, uninstalled_at: new Date().toISOString() }).eq("shop", shop);
+  } else if (topic === "shop/redact") {
+    await db.from("curatist_shops").delete().eq("shop", shop); // cascades to every table
+  } else if (topic === "customers/redact") {
+    const ids = (body.orders_to_redact ?? []).map((id: number) => `gid://shopify/Order/${id}`);
+    if (ids.length) await db.from("curatist_returns").update({ customer: null, items: null, notes: null }).eq("shop", shop).in("order_id", ids);
+  } else if (topic === "customers/data_request") {
+    // We keep only what the merchant typed on returns (customer name). Nothing to send automatically.
+  } else if (topic.startsWith("orders/") && s?.access_token) {
+    const tags: string = Array.isArray(body.tags) ? body.tags.join(", ") : (body.tags ?? "");
+    if (tags.includes("Shopify Collective")) {
+      const d: any = await gql(shop, s.access_token, `query($id: ID!) { order(id: $id) { ${ORDER_FIELDS} } }`, { id: body.admin_graphql_api_id });
+      if (d.order) await saveOrder(shop, d.order, await partnerVendors(shop));
+    }
+  }
+  return new Response("ok");
+}
+
+// ---------- main ----------
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (req.method !== "POST") return fail("POST only", 405);
+  if (req.headers.get("x-shopify-topic")) return await webhook(req);
+
+  let body: any;
+  try { body = await req.json(); } catch { return fail("Bad request"); }
+  const action = String(body.action ?? "");
+
+  try {
+    // ----- public partner page (no sign-in) -----
+    if (action === "page" || action === "apply") {
+      const { data: st } = await db.from("curatist_settings").select("*").eq("slug", String(body.slug ?? "")).maybeSingle();
+      if (!st) return fail("This page isn't available.", 404);
+      const { data: sh } = await db.from("curatist_shops").select("name,uninstalled_at").eq("shop", st.shop).maybeSingle();
+      if (!sh || sh.uninstalled_at) return fail("This page isn't available.", 404);
+      if (action === "page") {
+        return json({ store: sh.name, title: st.page_title, intro: st.page_intro, requirements: st.requirements,
+          standard_margin: st.standard_margin, valued_margin: st.valued_margin, return_window_days: st.return_window_days });
+      }
+      if (body.website_url_confirm) return json({ ok: true }); // honeypot: bots fill hidden fields
+      const a = body.application ?? {};
+      const clip = (v: unknown, n = 300) => (v == null ? null : String(v).trim().slice(0, n) || null);
+      if (!clip(a.brand) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(a.email ?? ""))) return fail("Add your brand name and a valid email.");
+      const { count } = await db.from("curatist_applications").select("id", { count: "exact", head: true })
+        .eq("shop", st.shop).eq("email", String(a.email).toLowerCase()).gte("created_at", new Date(Date.now() - 864e5).toISOString());
+      if ((count ?? 0) >= 3) return fail("We already have your application. We'll be in touch soon.");
+      await db.from("curatist_applications").insert({
+        shop: st.shop, brand: clip(a.brand, 120), website: clip(a.website), instagram: clip(a.instagram, 80),
+        contact_name: clip(a.contact_name, 120), email: String(a.email).toLowerCase().slice(0, 200), category: clip(a.category, 120),
+        ships_from: clip(a.ships_from, 120), message: clip(a.message, 2000), agreed_terms: !!a.agreed_terms,
+      });
+      return json({ ok: true });
+    }
+
+    // ----- embedded admin (App Bridge token) -----
+    const sessionToken = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+    const shop = await verifySessionToken(sessionToken);
+    let s = await loadShop(shop);
+    if (!s?.access_token) {
+      const t = await exchangeToken(shop, sessionToken);
+      const info: any = await gql(shop, t.access_token, `{ shop { name email } }`);
+      await db.from("curatist_shops").upsert({ shop, access_token: t.access_token, scope: t.scope, name: info.shop.name,
+        email: info.shop.email, uninstalled_at: null, installed_at: new Date().toISOString() });
+      await db.from("curatist_settings").upsert({ shop, slug: slugify(info.shop.name) + "-" + crypto.randomUUID().slice(0, 4),
+        page_title: `Partner with ${info.shop.name}`, requirements: [
+          "Your store is on Shopify with Shopify Payments, in the same country as ours",
+          "You ship orders within 3 business days and add tracking",
+          "You approve returns and exchanges within our return window",
+          "Your products have clean photos, sizing, and descriptions",
+        ] }, { onConflict: "shop", ignoreDuplicates: true });
+      s = await loadShop(shop);
+    }
+    const token = s!.access_token as string;
+    const limitFor = (p: string) => PLAN_LIMITS[p] ?? 3;
+
+    switch (action) {
+      case "hello": {
+        const plan = await currentPlan(shop, token);
+        await db.from("curatist_shops").update({ plan: plan.plan, plan_status: plan.status }).eq("shop", shop);
+        const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
+        const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
+        const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
+        const { count: openReturns } = await db.from("curatist_returns").select("id", { count: "exact", head: true }).eq("shop", shop).not("status", "in", "(refunded,closed)");
+        return json({ shop, name: s!.name, plan, limit: limitFor(plan.plan), settings, synced: s!.last_sync_at, has_orders: (lines ?? 0) > 0,
+          new_applications: newApps ?? 0, open_returns: openReturns ?? 0 });
+      }
+      case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
+
+      case "scorecards": {
+        const days = Math.min(Math.max(Number(body.days) || 90, 7), 365);
+        const since = new Date(Date.now() - days * 864e5).toISOString();
+        const { data: lines } = await db.from("curatist_order_lines").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+        const { data: partners } = await db.from("curatist_partners").select("*").eq("shop", shop);
+        const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
+        const { data: rets } = await db.from("curatist_returns").select("partner,label_cost,fee,status").eq("shop", shop).gte("created_at", since);
+        return json({ days, cards: scorecards(lines ?? [], partners ?? [], rets ?? [], settings ?? {}, Date.now()) });
+      }
+      case "orders": {
+        const { data } = await db.from("curatist_order_lines").select("*").eq("shop", shop).eq("partner", String(body.partner))
+          .order("created_at", { ascending: false }).limit(100);
+        return json({ orders: data ?? [] });
+      }
+
+      case "partners": {
+        const { data } = await db.from("curatist_partners").select("*").eq("shop", shop).order("name");
+        return json({ partners: data ?? [] });
+      }
+      case "save_partner": {
+        const p = body.partner ?? {};
+        const name = String(p.name ?? "").trim();
+        if (!name) return fail("Partner name is required.");
+        const row = { shop, name, vendors: (p.vendors ?? []).map((v: string) => String(v).trim()).filter(Boolean).slice(0, 20),
+          tier: ["standard", "valued", "custom"].includes(p.tier) ? p.tier : "standard",
+          margin_pct: p.margin_pct === "" || p.margin_pct == null ? null : Number(p.margin_pct),
+          contact_name: p.contact_name ?? null, contact_email: p.contact_email ?? null, return_address: p.return_address ?? null,
+          ships_to: p.ships_to ?? null, status: ["active", "paused", "ended"].includes(p.status) ? p.status : "active",
+          notes: p.notes ?? null, updated_at: new Date().toISOString() };
+        const { error } = await db.from("curatist_partners").upsert(row, { onConflict: "shop,name" });
+        if (error) throw error;
+        return json({ ok: true });
+      }
+
+      case "returns": {
+        const { data } = await db.from("curatist_returns").select("*").eq("shop", shop).order("created_at", { ascending: false }).limit(300);
+        return json({ returns: data ?? [] });
+      }
+      case "find_order": {
+        // Look up an order by its number so the returns form can fill partner and items.
+        const q = String(body.name ?? "").replace(/[^0-9A-Za-z#-]/g, "");
+        const d: any = await gql(shop, token, `query($q: String) { orders(first: 1, query: $q) { nodes { ${ORDER_FIELDS} } } }`, { q: `name:${q.startsWith("#") ? q : "#" + q}` });
+        const o = d.orders.nodes[0];
+        if (!o) return fail("No order with that number.", 404);
+        const vend = await partnerVendors(shop);
+        const lines = parseOrder(o, vend.map, vend.names);
+        return json({ order: { id: o.id, name: o.name, created_at: o.createdAt, partners: lines.map((l) => ({ partner: l.partner, units: l.units, revenue: l.revenue })) } });
+      }
+      case "save_return": {
+        const r = body.ret ?? {};
+        const { data: settings } = await db.from("curatist_settings").select("return_fee").eq("shop", shop).single();
+        const row: any = { shop, order_name: r.order_name ?? null, order_id: r.order_id ?? null, partner: r.partner ?? null,
+          customer: r.customer ?? null, items: r.items ?? null, kind: r.kind === "exchange" ? "exchange" : "return", reason: r.reason ?? null,
+          status: r.status ?? "requested", refund_to: r.refund_to === "store_credit" ? "store_credit" : "original",
+          fee: r.fee != null && r.fee !== "" ? Number(r.fee) : (r.kind !== "exchange" && r.refund_to !== "store_credit" ? Number(settings?.return_fee ?? 0) : 0),
+          label_cost: Number(r.label_cost || 0), tracking: r.tracking ?? null, notes: r.notes ?? null, updated_at: new Date().toISOString() };
+        if (r.id) {
+          const { error } = await db.from("curatist_returns").update(row).eq("id", r.id).eq("shop", shop);
+          if (error) throw error;
+        } else {
+          const { error } = await db.from("curatist_returns").insert(row);
+          if (error) throw error;
+        }
+        return json({ ok: true });
+      }
+
+      case "applications": {
+        const { data } = await db.from("curatist_applications").select("*").eq("shop", shop).order("created_at", { ascending: false }).limit(200);
+        return json({ applications: data ?? [] });
+      }
+      case "set_application": {
+        const status = ["new", "reviewing", "approved", "declined"].includes(body.status) ? body.status : "reviewing";
+        await db.from("curatist_applications").update({ status }).eq("id", String(body.id)).eq("shop", shop);
+        return json({ ok: true });
+      }
+
+      case "save_settings": {
+        const x = body.settings ?? {};
+        const num = (v: unknown, d: number) => (v === "" || v == null || isNaN(Number(v)) ? d : Number(v));
+        await db.from("curatist_settings").update({
+          return_fee: num(x.return_fee, 5), return_window_days: num(x.return_window_days, 14),
+          standard_margin: num(x.standard_margin, 30), valued_margin: num(x.valued_margin, 25), fast_ship_days: num(x.fast_ship_days, 3),
+          page_title: x.page_title ?? null, page_intro: x.page_intro ?? null, free_ship_note: x.free_ship_note ?? null,
+          requirements: Array.isArray(x.requirements) ? x.requirements.map(String).filter(Boolean).slice(0, 15) : [],
+          updated_at: new Date().toISOString(),
+        }).eq("shop", shop);
+        return json({ ok: true });
+      }
+      default: return fail("Unknown action");
+    }
+  } catch (e) {
+    console.error(e);
+    return fail(e instanceof Error ? e.message : "Something went wrong");
+  }
+});
