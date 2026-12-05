@@ -242,7 +242,6 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
   }
   return cards.sort((a, b) => b.revenue - a.revenue);
 }
-
 // ===== end logic.ts =====
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
@@ -395,6 +394,18 @@ function slugify(s: string) {
   return s.toLowerCase().replace(/\.myshopify\.com$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
 }
 
+// ---------- webhook registration (on first install) ----------
+const HOOK_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/curatist`;
+async function registerWebhooks(shop: string, token: string) {
+  for (const topic of ["ORDERS_CREATE", "ORDERS_UPDATED", "ORDERS_CANCELLED", "APP_UNINSTALLED"]) {
+    try {
+      await gql(shop, token, `mutation($t: WebhookSubscriptionTopic!, $u: String!) {
+        webhookSubscriptionCreate(topic: $t, webhookSubscription: { uri: $u, format: JSON }) { userErrors { message } } }`,
+        { t: topic, u: HOOK_URL });
+    } catch (e) { console.error("webhook", topic, e); }
+  }
+}
+
 // ---------- webhooks ----------
 async function webhook(req: Request) {
   const raw = new Uint8Array(await req.arrayBuffer()) as Uint8Array<ArrayBuffer>;
@@ -476,6 +487,7 @@ Deno.serve(async (req) => {
           "You approve returns and exchanges within our return window",
           "Your products have clean photos, sizing, and descriptions",
         ] }, { onConflict: "shop", ignoreDuplicates: true });
+      await registerWebhooks(shop, t.access_token);
       s = await loadShop(shop);
     }
     const token = s!.access_token as string;
