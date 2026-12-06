@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>The Curatist</title>
+<title>The Collectivist</title>
 <!-- Replace with the client ID from the Dev Dashboard once the app is created -->
 <meta name="shopify-api-key" content="de34af74cc38a0e35db1fd0a5a67a81a">
 <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
@@ -101,7 +101,7 @@ function show() { tabs(); ({ overview, partners, returns, applications, settings
 async function overview() {
   if (!S.has_orders) {
     out.innerHTML = `<div class="card empty"><h2>Let's pull in your <em>Collective orders</em></h2>
-      <p>The Curatist reads orders tagged Shopify Collective from the last 60 days and builds a scorecard for every partner brand.</p>
+      <p>The Collectivist reads orders tagged Shopify Collective from the last 60 days and builds a scorecard for every partner brand.</p>
       <button class="b" id="first">Get my scorecards</button><p class="meta" id="fm"></p></div>`;
     document.getElementById('first').onclick = runSync;
     return;

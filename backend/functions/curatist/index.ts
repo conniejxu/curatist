@@ -1,4 +1,4 @@
-// The Curatist (working name) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
+// The Collectivist (formerly The Curatist) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
 // Secrets: CURATIST_CLIENT_ID, CURATIST_CLIENT_SECRET (from the app in the Dev Dashboard).
 // Optional: CURATIST_PRIVATE_CLIENT_ID[_2|_3] + CURATIST_PRIVATE_CLIENT_SECRET[_2|_3] for custom-distribution copies
 // (Fur Elise = no suffix, Elise Galleria = _2) that can read orders before App Store review. Private installs get the Pro limit.

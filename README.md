@@ -1,4 +1,4 @@
-# The Curatist (v1)
+# The Collectivist (v1, formerly The Curatist)
 
 A Shopify app for stores that sell other brands through Shopify Collective. It turns Collective orders into a scorecard for every partner brand, tracks returns and exchanges, keeps partner terms in one place, and gives the store a public page where brands can apply.
 
