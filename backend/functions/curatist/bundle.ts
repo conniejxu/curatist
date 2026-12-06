@@ -404,13 +404,13 @@ async function sync(shop: string, token: string, days = 60) {
   let after: string | null = null, pages = 0, saved = 0, orders = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String, $q: String) {
-      orders(first: 50, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
+      orders(first: 25, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
         pageInfo { hasNextPage endCursor } nodes { ${ORDER_FIELDS} } } }`,
       { after, q: `tag:'Shopify Collective' created_at:>=${since}` });
     for (const o of d.orders.nodes) { orders++; saved += await saveOrder(shop, o, vend); }
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
-  } while (after && pages < 30);
+  } while (after && pages < 60);
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
   return { orders, lines: saved };
 }
