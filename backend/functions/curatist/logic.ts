@@ -225,7 +225,7 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
 
     const flags: string[] = [];
     if (lateOpen) flags.push(`${lateOpen} order${lateOpen > 1 ? "s" : ""} not shipped after ${fast} days`);
-    if (margin != null && agreed != null && margin < agreed - 1) flags.push(`Margin ${margin.toFixed(0)}% is below the agreed ${agreed}%`);
+    if (margin != null && agreed != null && margin < agreed - 1) flags.push(`Margin ${margin.toFixed(0)}% is below the agreed ${Math.round(agreed)}%`);
     if (L.length >= 5 && cancelPct >= 10) flags.push(`${cancelPct.toFixed(0)}% of orders cancelled`);
     if (live.length >= 5 && refundPct >= 10) flags.push(`${refundPct.toFixed(0)}% of orders refunded`);
     if (profit < 0 && live.length) flags.push("Losing money after shipping and returns");
@@ -253,6 +253,6 @@ export function collectiveMargin(variants: { price: unknown; cost: unknown }[]):
     const p = money(v.price), c = money(v.cost);
     if (p > 0 && c > 0) { price += p; cost += c; }
   }
-  return price > 0 ? round((1 - cost / price) * 100) : null;
+  return price > 0 ? Math.round((1 - cost / price) * 100) : null;
 }
 
