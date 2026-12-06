@@ -135,7 +135,7 @@ function card(c) {
     <div class="kv">
       <span>Sales</span><span>${$m(c.revenue)} · ${c.orders} orders</span>
       <span>Profit</span><span style="color:${c.profit < 0 ? 'var(--bad)' : 'inherit'}">${$m(c.profit)}</span>
-      <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(${c.agreed_source === 'collective' ? 'set in Collective' : 'agreed'} ${c.agreed_margin}%)</span>` : ''}</span>
+      <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(${c.agreed_source === 'collective' ? 'set in Collective' : 'agreed'} ${Math.round(c.agreed_margin)}%)</span>` : ''}</span>
       <span>Ships in</span><span>${c.avg_ship_days == null ? '–' : c.avg_ship_days.toFixed(1) + ' days'} · ${pct(c.on_time_pct)} on time</span>
       <span>Cancelled · Refunded</span><span>${c.cancel_pct}% · ${c.refund_pct}%</span>
       <span>Their shipping</span><span>${$m(c.partner_shipping)}</span>
@@ -166,7 +166,7 @@ async function partners() {
     <p class="meta">Partners appear here on their first Collective order. Add terms, contacts, and return addresses so returns and margin checks work.</p>
     ${partners.length ? `<table><tr><th>Brand</th><th>Tier</th><th>Margin</th><th>Contact</th><th>Return address</th><th>Status</th></tr>
     ${partners.map((p, i) => `<tr class="click" data-i="${i}"><td><strong>${esc(p.name)}</strong>${p.vendors?.length ? `<br><span class="meta">${esc(p.vendors.join(', '))}</span>` : ''}</td><td>${esc(p.tier)}</td>
-      <td>${p.margin_pct != null ? p.margin_pct + '%' : p.collective_margin != null ? p.collective_margin + '% <span class="meta">Collective</span>' : (p.tier === 'valued' ? S.settings.valued_margin : p.tier === 'standard' ? S.settings.standard_margin : '–') + (p.tier !== 'custom' ? '% <span class="meta">tier</span>' : '')}</td>
+      <td>${p.margin_pct != null ? p.margin_pct + '%' : p.collective_margin != null ? Math.round(p.collective_margin) + '% <span class="meta">Collective</span>' : (p.tier === 'valued' ? S.settings.valued_margin : p.tier === 'standard' ? S.settings.standard_margin : '–') + (p.tier !== 'custom' ? '% <span class="meta">tier</span>' : '')}</td>
       <td>${esc(p.contact_name || '')}${p.contact_email ? `<br><span class="meta">${esc(p.contact_email)}</span>` : ''}</td>
       <td>${p.return_address ? '✓' : '<span class="err">Missing</span>'}</td><td><span class="pill">${esc(p.status)}</span></td></tr>`).join('')}</table>`
       : '<p class="empty">No partners yet. Refresh orders or add one.</p>'}</div>`;
