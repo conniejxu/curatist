@@ -256,3 +256,12 @@ export function collectiveMargin(variants: { price: unknown; cost: unknown }[]):
   return price > 0 ? Math.round((1 - cost / price) * 100) : null;
 }
 
+
+// Which Collective supplier a product belongs to. Collective tags imported products with the supplier's store name;
+// prefer a tag that is already a known partner, then a lone extra tag, then the vendor.
+export function supplierForProduct(tags: string[], vendor: string | null, known: Map<string, string>): string | null {
+  for (const t of tags) { const k = known.get(t.toLowerCase()); if (k) return k; }
+  if (vendor) { const k = known.get(vendor.toLowerCase()); if (k) return k; }
+  if (tags.length === 1) return tags[0];
+  return vendor || null;
+}

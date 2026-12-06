@@ -71,7 +71,7 @@ dialog::backdrop{background:rgba(30,25,20,.35)}
 <script>
 (() => {
 const FN = 'https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist';
-const APPLY = 'https://thecuratist.app/';
+const APPLY = 'https://conniejxu.github.io/curatist/apply?s=';
 const APP_HANDLE = 'the-curatist';
 const out = document.getElementById('out'), dlg = document.getElementById('dlg'), dlgBody = document.getElementById('dlgBody');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -110,8 +110,10 @@ async function overview() {
   const { cards } = await call('scorecards', { days });
   const live = cards.filter(c => c.orders);
   const tot = k => live.reduce((a, c) => a + (c[k] || 0), 0);
-  const flagged = cards.filter(c => c.flags.length && c.status === 'active');
+  const flagged = live.filter(c => c.flags.length && c.status === 'active');
   const over = cards.length > S.limit;
+  const shown = cards.slice(0, S.limit);
+  const quiet = shown.filter(c => !c.orders).sort((a, b) => a.partner.localeCompare(b.partner));
   out.innerHTML = `
   ${over ? `<div class="card" style="border-color:var(--clay)"><p><strong>You have ${cards.length} partners.</strong> Your plan covers ${S.limit}. Scorecards past the first ${S.limit} are hidden until you upgrade.</p><button class="b sm" id="plans">See plans</button></div>` : ''}
   <div class="row" style="margin-bottom:10px"><p class="meta">Last ${days} days · ${live.length} partners with orders</p>
@@ -122,7 +124,9 @@ async function overview() {
     <div><b>${tot('orders')}</b><span class="meta">Orders</span></div>
     <div><b>${flagged.length}</b><span class="meta">Partners need a look</span></div>
   </div>
-  <div class="grid">${cards.slice(0, S.limit).map(card).join('') || '<div class="card empty">No partner orders in this window.</div>'}</div>
+  <div class="grid">${shown.filter(c => c.orders).map(card).join('') || '<div class="card empty">No partner orders in this window.</div>'}</div>
+  ${quiet.length ? `<div class="card" style="margin-top:14px"><h3>No orders in the last ${days} days <span class="meta">· ${quiet.length} brands</span></h3>
+    <table><tr><th>Brand</th><th>Margin</th><th>Return address</th></tr>${quiet.map(c => `<tr><td>${esc(c.partner)}</td><td>${c.agreed_margin != null ? Math.round(c.agreed_margin) + '% <span class="meta">' + (c.agreed_source === 'collective' ? 'set in Collective' : c.agreed_source === 'yours' ? 'yours' : 'tier') + '</span>' : '–'}</td><td>${c.flags.some(f => /return address/i.test(f)) ? '<span class="meta">Missing</span>' : 'On file'}</td></tr>`).join('')}</table></div>` : ''}
   <p class="meta" style="margin-top:14px">Profit = sales, less refunds, what you pay the partner, their shipping charge, and return label costs net of return fees. Grades weigh on-time shipping (50%), cancellations, refunds, and orders still waiting to ship. Partners need 3 orders for a grade.</p>`;
   document.getElementById('days').onchange = e => { days = +e.target.value; overview().catch(fail); };
   const p = document.getElementById('plans'); if (p) p.onclick = openPlans;
@@ -154,7 +158,7 @@ async function runSync() {
   const b = document.getElementById('syncBtn'), f = document.getElementById('first');
   [b, f].forEach(x => x && (x.disabled = true));
   const fm = document.getElementById('fm'); if (fm) fm.textContent = 'Reading your orders. This takes under a minute…';
-  try { const r = await call('sync'); toast(`Read ${r.orders} Collective orders`); S = await call('hello'); head(); show(); }
+  try { const r = await call('sync'); toast(`Read ${r.orders} Collective orders and ${r.brands ?? 0} Collective brands`); S = await call('hello'); head(); show(); }
   catch (e) { fail(e); }
   [b, f].forEach(x => x && (x.disabled = false));
 }

@@ -85,3 +85,15 @@ assert.equal(collectiveMargin([]), null);
 }
 console.log("collective margin tests passed");
 
+
+// supplierForProduct
+{
+  const { supplierForProduct } = await import("../logic.ts");
+  const known = new Map([["come here buddy", "Come Here Buddy"], ["chb", "Come Here Buddy"]]);
+  const eq = (a: unknown, b: unknown, m: string) => { if (a !== b) throw new Error(`${m}: ${a} !== ${b}`); };
+  eq(supplierForProduct(["Come Here Buddy"], "CHB", known), "Come Here Buddy", "known tag");
+  eq(supplierForProduct(["dog", "sale"], "chb", known), "Come Here Buddy", "known vendor");
+  eq(supplierForProduct(["New Brand"], "NB", known), "New Brand", "lone tag");
+  eq(supplierForProduct(["a", "b"], "Vendor Co", known), "Vendor Co", "vendor fallback");
+  console.log("supplier tests passed");
+}

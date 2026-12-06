@@ -1,5 +1,5 @@
 // Single-file build of index.ts + logic.ts for the Supabase dashboard editor. Regenerate after edits.
-// The Curatist (working name) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
+// The Collectivist (formerly The Curatist) v1 server. Supabase Edge Function "curatist" (Verify JWT: OFF, it checks Shopify's own tokens).
 // Secrets: CURATIST_CLIENT_ID, CURATIST_CLIENT_SECRET (from the app in the Dev Dashboard).
 // Optional: CURATIST_PRIVATE_CLIENT_ID[_2|_3] + CURATIST_PRIVATE_CLIENT_SECRET[_2|_3] for custom-distribution copies
 // (Fur Elise = no suffix, Elise Galleria = _2) that can read orders before App Store review. Private installs get the Pro limit.
@@ -270,6 +270,17 @@ export function collectiveMargin(variants: { price: unknown; cost: unknown }[]):
   }
   return price > 0 ? Math.round((1 - cost / price) * 100) : null;
 }
+
+
+// Which Collective supplier a product belongs to. Collective tags imported products with the supplier's store name;
+// prefer a tag that is already a known partner, then a lone extra tag, then the vendor.
+export function supplierForProduct(tags: string[], vendor: string | null, known: Map<string, string>): string | null {
+  for (const t of tags) { const k = known.get(t.toLowerCase()); if (k) return k; }
+  if (vendor) { const k = known.get(vendor.toLowerCase()); if (k) return k; }
+  if (tags.length === 1) return tags[0];
+  return vendor || null;
+}
+
 // ===== end logic.ts =====
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
@@ -408,23 +419,41 @@ async function partnerVendors(shop: string) {
   return { map, names: (data ?? []).map((p: any) => p.name as string) };
 }
 
-// The margin each partner set in Collective, read from their products in your store (your price vs. their supplier price).
-async function readCollectiveMargins(shop: string, token: string, seen: Map<string, Set<string>>) {
+// Every Collective brand, read from the products Collective imported into your store (tagged "Shopify Collective"
+// plus the supplier's name). Adds a partner row for brands with no orders yet, and saves the margin set in Collective
+// (your price vs. their supplier price) for each one.
+async function readCollectiveCatalog(shop: string, token: string, seen: Map<string, Set<string>>) {
   const { data: partners } = await db.from("curatist_partners").select("name,vendors").eq("shop", shop);
+  const known = new Map<string, string>();
   for (const p of partners ?? []) {
-    const vendors = new Set<string>([...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]);
-    if (!vendors.size) continue;
-    const variants: { price: unknown; cost: unknown }[] = [];
-    for (const v of [...vendors].slice(0, 5)) {
-      try {
-        const d: any = await gql(shop, token, `query($q: String) { products(first: 25, query: $q) { nodes {
-          variants(first: 10) { nodes { price inventoryItem { unitCost { amount } } } } } } }`, { q: `vendor:"${v.replace(/"/g, "")}"` });
-        for (const pr of d.products.nodes) for (const x of pr.variants.nodes) variants.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
-      } catch (e) { console.error("collective margin", p.name, e); }
-    }
-    const m = collectiveMargin(variants);
-    if (m != null) await db.from("curatist_partners").update({ collective_margin: m }).eq("shop", shop).eq("name", p.name);
+    known.set(p.name.toLowerCase(), p.name);
+    for (const v of [...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]) known.set(String(v).toLowerCase(), p.name);
   }
+  const self = String((await loadShop(shop))?.name ?? "").toLowerCase();
+  const bySupplier = new Map<string, { price: unknown; cost: unknown }[]>();
+  let after: string | null = null, pages = 0;
+  do {
+    const d: any = await gql(shop, token, `query($after: String) { products(first: 50, after: $after, query: "tag:'Shopify Collective'") {
+      pageInfo { hasNextPage endCursor }
+      nodes { vendor tags variants(first: 10) { nodes { price inventoryItem { unitCost { amount } } } } } } }`, { after });
+    for (const pr of d.products.nodes) {
+      const tags: string[] = (pr.tags ?? []).filter((t: string) => t.toLowerCase() !== "shopify collective");
+      const supplier = supplierForProduct(tags, pr.vendor, known);
+      if (!supplier || supplier.toLowerCase() === self) continue;
+      const list = bySupplier.get(supplier) ?? [];
+      for (const x of pr.variants.nodes) list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+      bySupplier.set(supplier, list);
+    }
+    after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
+    pages++;
+  } while (after && pages < 100);
+  const fresh = [...bySupplier.keys()].filter((n) => !(partners ?? []).some((p: any) => p.name === n));
+  if (fresh.length) await db.from("curatist_partners").upsert(fresh.map((name) => ({ shop, name })), { onConflict: "shop,name", ignoreDuplicates: true });
+  for (const [name, variants] of bySupplier) {
+    const m = collectiveMargin(variants);
+    if (m != null) await db.from("curatist_partners").update({ collective_margin: m }).eq("shop", shop).eq("name", name);
+  }
+  return { brands: bySupplier.size, added: fresh.length };
 }
 
 async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
@@ -457,9 +486,10 @@ async function sync(shop: string, token: string, days = 60) {
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
   } while (after && pages < 150);
-  await readCollectiveMargins(shop, token, seen);
+  let catalog = { brands: 0, added: 0 };
+  try { catalog = await readCollectiveCatalog(shop, token, seen); } catch (e) { console.error("collective catalog", e); }
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
-  return { orders, lines: saved };
+  return { orders, lines: saved, brands: catalog.brands, added: catalog.added };
 }
 
 async function currentPlan(shop: string, token: string, app: App) {
