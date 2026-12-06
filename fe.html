@@ -71,7 +71,7 @@ dialog::backdrop{background:rgba(30,25,20,.35)}
 <script>
 (() => {
 const FN = 'https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist';
-const APPLY = 'https://conniejxu.github.io/curatist/apply?s=';
+const APPLY = 'https://thecuratist.app/';
 const APP_HANDLE = 'the-curatist';
 const out = document.getElementById('out'), dlg = document.getElementById('dlg'), dlgBody = document.getElementById('dlgBody');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -293,7 +293,7 @@ async function settings() {
     <div class="two"><div><label>Counts as on time if shipped within (days)</label><input name="fast_ship_days" type="number" step="0.5" value="${s.fast_ship_days}"></div><div></div></div>
     <h2 style="margin-top:20px">Your <em>partner page</em></h2>
     <label>Link name</label><input name="slug" value="${esc(s.slug || '')}" placeholder="your-store">
-    <p class="meta">Your partner page: ${esc(APPLY)}<strong>${esc(s.slug || '')}</strong>. Tip: in Shopify, go to Content, then Menus, then URL redirects, and point a short path like /partners to this link.</p>
+    <p class="meta">Your partner page: ${esc(APPLY)}<strong>${esc(s.slug || '')}</strong>. Share it in your Instagram bio, emails, or anywhere brands find you.</p>
     <label>Title</label><input name="page_title" value="${esc(s.page_title || '')}">
     <label>Intro</label><textarea name="page_intro" placeholder="Who you are, who shops with you, and what kind of brands you carry">${esc(s.page_intro || '')}</textarea>
     <label>Requirements (one per line)</label><textarea name="requirements" style="min-height:120px">${esc((s.requirements || []).join('\n'))}</textarea>
