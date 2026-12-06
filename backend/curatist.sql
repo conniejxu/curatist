@@ -120,3 +120,5 @@ alter table curatist_shops add column if not exists refresh_expires_at timestamp
 alter table curatist_shops add column if not exists app_client_id text;
 -- Dec 6 2026: full retail price per partner line, so agreed margins are checked before discounts.
 alter table curatist_order_lines add column if not exists list_price numeric;
+-- Dec 6 2026: margin each partner set in Collective (your retail price vs. their supplier price), read from products on sync.
+alter table curatist_partners add column if not exists collective_margin numeric;

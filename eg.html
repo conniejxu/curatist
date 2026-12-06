@@ -71,7 +71,7 @@ dialog::backdrop{background:rgba(30,25,20,.35)}
 <script>
 (() => {
 const FN = 'https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist';
-const APPLY = 'https://conniejxu.github.io/curatist/apply.html?s=';
+const APPLY = 'https://conniejxu.github.io/curatist/apply?s=';
 const APP_HANDLE = 'the-curatist';
 const out = document.getElementById('out'), dlg = document.getElementById('dlg'), dlgBody = document.getElementById('dlgBody');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -135,7 +135,7 @@ function card(c) {
     <div class="kv">
       <span>Sales</span><span>${$m(c.revenue)} · ${c.orders} orders</span>
       <span>Profit</span><span style="color:${c.profit < 0 ? 'var(--bad)' : 'inherit'}">${$m(c.profit)}</span>
-      <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(agreed ${c.agreed_margin}%)</span>` : ''}</span>
+      <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(${c.agreed_source === 'collective' ? 'set in Collective' : 'agreed'} ${c.agreed_margin}%)</span>` : ''}</span>
       <span>Ships in</span><span>${c.avg_ship_days == null ? '–' : c.avg_ship_days.toFixed(1) + ' days'} · ${pct(c.on_time_pct)} on time</span>
       <span>Cancelled · Refunded</span><span>${c.cancel_pct}% · ${c.refund_pct}%</span>
       <span>Their shipping</span><span>${$m(c.partner_shipping)}</span>
@@ -166,7 +166,7 @@ async function partners() {
     <p class="meta">Partners appear here on their first Collective order. Add terms, contacts, and return addresses so returns and margin checks work.</p>
     ${partners.length ? `<table><tr><th>Brand</th><th>Tier</th><th>Margin</th><th>Contact</th><th>Return address</th><th>Status</th></tr>
     ${partners.map((p, i) => `<tr class="click" data-i="${i}"><td><strong>${esc(p.name)}</strong>${p.vendors?.length ? `<br><span class="meta">${esc(p.vendors.join(', '))}</span>` : ''}</td><td>${esc(p.tier)}</td>
-      <td>${p.margin_pct != null ? p.margin_pct + '%' : (p.tier === 'valued' ? S.settings.valued_margin : p.tier === 'standard' ? S.settings.standard_margin : '–') + (p.tier !== 'custom' ? '% <span class="meta">tier</span>' : '')}</td>
+      <td>${p.margin_pct != null ? p.margin_pct + '%' : p.collective_margin != null ? p.collective_margin + '% <span class="meta">Collective</span>' : (p.tier === 'valued' ? S.settings.valued_margin : p.tier === 'standard' ? S.settings.standard_margin : '–') + (p.tier !== 'custom' ? '% <span class="meta">tier</span>' : '')}</td>
       <td>${esc(p.contact_name || '')}${p.contact_email ? `<br><span class="meta">${esc(p.contact_email)}</span>` : ''}</td>
       <td>${p.return_address ? '✓' : '<span class="err">Missing</span>'}</td><td><span class="pill">${esc(p.status)}</span></td></tr>`).join('')}</table>`
       : '<p class="empty">No partners yet. Refresh orders or add one.</p>'}</div>`;
@@ -179,7 +179,7 @@ function editPartner(p) {
     <form id="pf">
     ${isNew ? `<label>Brand name, exactly as it shows on Collective orders</label><input name="name" required>` : ''}
     <div class="two"><div><label>Tier</label><select name="tier">${['standard', 'valued', 'custom'].map(t => `<option ${p.tier === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
-    <div><label>Agreed margin % (blank uses the tier)</label><input name="margin_pct" type="number" step="0.5" value="${p.margin_pct ?? ''}"></div></div>
+    <div><label>Agreed margin % (blank uses the margin set in Collective)</label><input name="margin_pct" type="number" step="0.5" value="${p.margin_pct ?? ''}"></div></div>
     <div class="two"><div><label>Contact name</label><input name="contact_name" value="${esc(p.contact_name || '')}"></div>
     <div><label>Contact email</label><input name="contact_email" type="email" value="${esc(p.contact_email || '')}"></div></div>
     <label>Return address</label><textarea name="return_address">${esc(p.return_address || '')}</textarea>
@@ -292,12 +292,16 @@ async function settings() {
     <div><label>Return window (days)</label><input name="return_window_days" type="number" value="${s.return_window_days}"></div></div>
     <div class="two"><div><label>Counts as on time if shipped within (days)</label><input name="fast_ship_days" type="number" step="0.5" value="${s.fast_ship_days}"></div><div></div></div>
     <h2 style="margin-top:20px">Your <em>partner page</em></h2>
+    <label>Link name</label><input name="slug" value="${esc(s.slug || '')}" placeholder="your-store">
+    <p class="meta">Your partner page: ${esc(APPLY)}<strong>${esc(s.slug || '')}</strong>. Tip: in Shopify, go to Content, then Menus, then URL redirects, and point a short path like /partners to this link.</p>
     <label>Title</label><input name="page_title" value="${esc(s.page_title || '')}">
     <label>Intro</label><textarea name="page_intro" placeholder="Who you are, who shops with you, and what kind of brands you carry">${esc(s.page_intro || '')}</textarea>
     <label>Requirements (one per line)</label><textarea name="requirements" style="min-height:120px">${esc((s.requirements || []).join('\n'))}</textarea>
     <p style="margin-top:14px"><button class="b">Save</button></p></form>
-    <div class="card"><div class="row"><div><h2>Your plan</h2><p class="meta">${esc(S.plan.plan)}${S.plan.test ? ' (test)' : ''} · covers ${S.limit >= 100000 ? 'unlimited' : S.limit} partners. Billed on your Shopify invoice.</p></div><button class="b ghost" id="plans">Change plan</button></div></div>`;
-  document.getElementById('plans').onclick = openPlans;
+    ${S.private
+      ? `<div class="card"><h2>Your plan</h2><p class="meta">Pro, included for your store. Unlimited partners, nothing to pay.</p></div>`
+      : `<div class="card"><div class="row"><div><h2>Your plan</h2><p class="meta">${esc(S.plan.plan)}${S.plan.test ? ' (test)' : ''} · covers ${S.limit >= 100000 ? 'unlimited' : S.limit} partners. Billed on your Shopify invoice.</p></div><button class="b ghost" id="plans">Change plan</button></div></div>`}`;
+  const pb = document.getElementById('plans'); if (pb) pb.onclick = openPlans;
   document.getElementById('sf').onsubmit = async e => {
     e.preventDefault();
     const v = Object.fromEntries(new FormData(e.target));

@@ -10,7 +10,7 @@
 //   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { parseOrder, scorecards, type OrderLine } from "./logic.ts";
+import { collectiveMargin, parseOrder, scorecards, type OrderLine } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -148,8 +148,27 @@ async function partnerVendors(shop: string) {
   return { map, names: (data ?? []).map((p: any) => p.name as string) };
 }
 
-async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }) {
-  const lines: OrderLine[] = parseOrder(order, vend.map, vend.names);
+// The margin each partner set in Collective, read from their products in your store (your price vs. their supplier price).
+async function readCollectiveMargins(shop: string, token: string, seen: Map<string, Set<string>>) {
+  const { data: partners } = await db.from("curatist_partners").select("name,vendors").eq("shop", shop);
+  for (const p of partners ?? []) {
+    const vendors = new Set<string>([...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]);
+    if (!vendors.size) continue;
+    const variants: { price: unknown; cost: unknown }[] = [];
+    for (const v of [...vendors].slice(0, 5)) {
+      try {
+        const d: any = await gql(shop, token, `query($q: String) { products(first: 25, query: $q) { nodes {
+          variants(first: 10) { nodes { price inventoryItem { unitCost { amount } } } } } } }`, { q: `vendor:"${v.replace(/"/g, "")}"` });
+        for (const pr of d.products.nodes) for (const x of pr.variants.nodes) variants.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+      } catch (e) { console.error("collective margin", p.name, e); }
+    }
+    const m = collectiveMargin(variants);
+    if (m != null) await db.from("curatist_partners").update({ collective_margin: m }).eq("shop", shop).eq("name", p.name);
+  }
+}
+
+async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
+  const lines: OrderLine[] = parseOrder(order, vend.map, vend.names, seen);
   if (!lines.length) return 0;
   const rows = lines.map((l) => ({ shop, ...l, updated_at: new Date().toISOString() }));
   const { error } = await db.from("curatist_order_lines").upsert(rows, { onConflict: "shop,order_id,partner" });
@@ -168,15 +187,17 @@ async function sync(shop: string, token: string, days = 60) {
   const since = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
   const vend = await partnerVendors(shop);
   let after: string | null = null, pages = 0, saved = 0, orders = 0;
+  const seen = new Map<string, Set<string>>();
   do {
     const d: any = await gql(shop, token, `query($after: String, $q: String) {
       orders(first: 10, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
         pageInfo { hasNextPage endCursor } nodes { ${ORDER_FIELDS} } } }`,
       { after, q: `tag:'Shopify Collective' created_at:>=${since}` });
-    for (const o of d.orders.nodes) { orders++; saved += await saveOrder(shop, o, vend); }
+    for (const o of d.orders.nodes) { orders++; saved += await saveOrder(shop, o, vend, seen); }
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
   } while (after && pages < 150);
+  await readCollectiveMargins(shop, token, seen);
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
   return { orders, lines: saved };
 }
@@ -318,7 +339,7 @@ Deno.serve(async (req) => {
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
         const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
         const { count: openReturns } = await db.from("curatist_returns").select("id", { count: "exact", head: true }).eq("shop", shop).not("status", "in", "(refunded,closed)");
-        return json({ shop, name: s!.name, plan, limit: limitFor(plan.plan), settings, synced: s!.last_sync_at, has_orders: (lines ?? 0) > 0,
+        return json({ shop, name: s!.name, plan, private: app.private, limit: limitFor(plan.plan), settings, synced: s!.last_sync_at, has_orders: (lines ?? 0) > 0,
           new_applications: newApps ?? 0, open_returns: openReturns ?? 0 });
       }
       case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
@@ -401,6 +422,13 @@ Deno.serve(async (req) => {
 
       case "save_settings": {
         const x = body.settings ?? {};
+        if (x.slug != null && x.slug !== "") {
+          const slug = slugify(String(x.slug));
+          if (slug.length < 3) return fail("Make the link name at least 3 letters.");
+          const { data: taken } = await db.from("curatist_settings").select("shop").eq("slug", slug).neq("shop", shop).maybeSingle();
+          if (taken) return fail("That link name is taken. Try another.");
+          await db.from("curatist_settings").update({ slug }).eq("shop", shop);
+        }
         const num = (v: unknown, d: number) => (v === "" || v == null || isNaN(Number(v)) ? d : Number(v));
         await db.from("curatist_settings").update({
           return_fee: num(x.return_fee, 5), return_window_days: num(x.return_window_days, 14),

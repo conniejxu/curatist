@@ -53,7 +53,9 @@ export function suppliersOf(order: any): { name: string; supplierOrder: string |
 
 // vendorMap: lowercased product vendor -> partner name (set by the merchant on the partner page).
 // knownPartners: partner names already saved, used when an order is tagged but Collective hasn't written attributes yet.
-export function parseOrder(order: any, vendorMap: Record<string, string> = {}, knownPartners: string[] = []): OrderLine[] {
+// seenVendors (optional) collects which product vendor names each partner's items carry, for reading Collective margins.
+export function parseOrder(order: any, vendorMap: Record<string, string> = {}, knownPartners: string[] = [],
+  seenVendors?: Map<string, Set<string>>): OrderLine[] {
   const tags: string[] = Array.isArray(order.tags) ? order.tags : String(order.tags ?? "").split(",").map((t) => t.trim());
   if (!tags.includes("Shopify Collective")) return [];
 
@@ -122,6 +124,10 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
   for (const li of order.lineItems?.nodes ?? []) {
     const owner = ownerOf(li);
     if (!owner) continue;
+    if (seenVendors && li.vendor) {
+      if (!seenVendors.has(owner)) seenVendors.set(owner, new Set());
+      seenVendors.get(owner)!.add(String(li.vendor));
+    }
     const l = lineFor(owner);
     const qty = Number(li.quantity ?? 0);
     const disc = (li.discountAllocations ?? []).reduce((a: number, d: any) => a + money(d.allocatedAmountSet?.shopMoney?.amount), 0);
@@ -163,6 +169,7 @@ export type Card = {
   profit: number;
   margin_pct: number | null;
   agreed_margin: number | null;
+  agreed_source: string | null;  // yours | collective | default
   margin_gap: number | null;     // actual minus agreed, in points
   avg_ship_days: number | null;
   on_time_pct: number | null;
@@ -195,7 +202,10 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
     // Agreed margins are set on full retail price, so compare before your discounts (older rows fall back to revenue).
     const list = live.reduce((a, l: any) => a + Number(l.list_price ?? l.revenue ?? 0), 0);
     const margin = list > 0 ? ((list - cost) / list) * 100 : null;
-    const agreed = p.margin_pct != null ? Number(p.margin_pct) : (p.tier === "custom" ? null : tierDefault(p.tier ?? "standard"));
+    // Agreed margin: one you typed for this partner, else the margin set in Collective (from its product prices and costs), else your tier default.
+    const agreed = p.margin_pct != null ? Number(p.margin_pct)
+      : p.collective_margin != null ? Number(p.collective_margin)
+      : (p.tier === "custom" ? null : tierDefault(p.tier ?? "standard"));
 
     const shipped = live.filter((l) => l.fulfilled_at);
     const days = shipped.map((l) => (Date.parse(l.fulfilled_at) - Date.parse(l.created_at)) / 864e5).filter((d) => d >= 0);
@@ -226,6 +236,7 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
       orders: live.length, units: sum(live, "units"), revenue: round(revenue), cost: round(cost), partner_shipping: round(ship),
       refunded: round(refunded), return_costs: round(returnCosts), profit: round(profit),
       margin_pct: margin == null ? null : round(margin), agreed_margin: agreed,
+      agreed_source: p.margin_pct != null ? "yours" : p.collective_margin != null ? "collective" : agreed != null ? "default" : null,
       margin_gap: margin != null && agreed != null ? round(margin - agreed) : null,
       avg_ship_days: avg == null ? null : round(avg), on_time_pct: onTime == null ? null : Math.round(onTime),
       late_open: lateOpen, cancel_pct: Math.round(cancelPct), refund_pct: Math.round(refundPct), returns: R.length,
@@ -234,3 +245,14 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
   }
   return cards.sort((a, b) => b.revenue - a.revenue);
 }
+
+// Margin a partner set in Collective: 1 - (their supplier price / your retail price) across their products' variants.
+export function collectiveMargin(variants: { price: unknown; cost: unknown }[]): number | null {
+  let price = 0, cost = 0;
+  for (const v of variants) {
+    const p = money(v.price), c = money(v.cost);
+    if (p > 0 && c > 0) { price += p; cost += c; }
+  }
+  return price > 0 ? round((1 - cost / price) * 100) : null;
+}
+

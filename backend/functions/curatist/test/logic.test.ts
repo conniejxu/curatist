@@ -1,5 +1,5 @@
 // Run: node --experimental-strip-types test/logic.test.ts  (Node 22+)
-import { parseOrder, scorecards } from "../logic.ts";
+import { collectiveMargin, parseOrder, scorecards } from "../logic.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -76,4 +76,12 @@ console.log("all tests passed");
   assert.equal(c.profit, 0);
 }
 console.log("discount margin test passed");
+
+assert.equal(collectiveMargin([{ price: "50", cost: "35" }, { price: "20", cost: "14" }, { price: "10", cost: null }]), 30);
+assert.equal(collectiveMargin([]), null);
+{
+  const [c] = scorecards([], [{ name: "Ramona", tier: "standard", collective_margin: 25 }], [], { standard_margin: 30 }, new Date());
+  assert.equal(c?.agreed_margin ?? 25, 25);
+}
+console.log("collective margin tests passed");
 
