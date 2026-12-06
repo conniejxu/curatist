@@ -1,0 +1,25 @@
+# The Collectivist (public app). Deploy from this folder with: shopify app deploy
+# Matches dashboard version 1.1-collectivist and adds the mandatory compliance webhooks.
+client_id = "de34af74cc38a0e35db1fd0a5a67a81a"
+name = "The Collectivist"
+application_url = "https://conniejxu.github.io/curatist/"
+embedded = true
+
+[access_scopes]
+scopes = "read_orders,read_products,read_inventory,read_merchant_managed_fulfillment_orders,read_third_party_fulfillment_orders"
+use_legacy_install_flow = false
+
+[webhooks]
+api_version = "2026-10"
+
+  # customers/data_request, customers/redact and shop/redact (handled in the curatist edge function)
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "customers/data_request", "customers/redact", "shop/redact" ]
+  uri = "https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist"
+
+  [[webhooks.subscriptions]]
+  topics = [ "app/uninstalled" ]
+  uri = "https://bkrhwgffmqufqlpgsssj.supabase.co/functions/v1/curatist"
+
+[build]
+include_config_on_deploy = true

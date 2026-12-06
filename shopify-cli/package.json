@@ -1,0 +1,1 @@
+{ "name": "collectivist-config", "private": true, "scripts": { "deploy": "shopify app deploy" } }
