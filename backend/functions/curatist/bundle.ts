@@ -356,18 +356,18 @@ async function gql(shop: string, token: string, query: string, variables: Record
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
   customAttributes { key value }
-  lineItems(first: 100) { nodes {
+  lineItems(first: 50) { nodes {
     id vendor quantity
     originalTotalSet { shopMoney { amount } }
     discountAllocations { allocatedAmountSet { shopMoney { amount } } }
     variant { inventoryItem { unitCost { amount } } }
   } }
-  fulfillmentOrders(first: 20) { nodes {
+  fulfillmentOrders(first: 5) { nodes {
     assignedLocation { name }
-    lineItems(first: 100) { nodes { lineItem { id } } }
+    lineItems(first: 50) { nodes { lineItem { id } } }
   } }
-  fulfillments(first: 20) { createdAt status fulfillmentLineItems(first: 100) { nodes { lineItem { id } } } }
-  refunds(first: 20) { refundLineItems(first: 100) { nodes { lineItem { id } subtotalSet { shopMoney { amount } } } } }
+  fulfillments(first: 5) { createdAt status fulfillmentLineItems(first: 50) { nodes { lineItem { id } } } }
+  refunds(first: 5) { refundLineItems(first: 50) { nodes { lineItem { id } subtotalSet { shopMoney { amount } } } } }
 `;
 
 async function loadShop(shop: string) {
@@ -404,13 +404,13 @@ async function sync(shop: string, token: string, days = 60) {
   let after: string | null = null, pages = 0, saved = 0, orders = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String, $q: String) {
-      orders(first: 25, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
+      orders(first: 10, after: $after, query: $q, sortKey: CREATED_AT, reverse: true) {
         pageInfo { hasNextPage endCursor } nodes { ${ORDER_FIELDS} } } }`,
       { after, q: `tag:'Shopify Collective' created_at:>=${since}` });
     for (const o of d.orders.nodes) { orders++; saved += await saveOrder(shop, o, vend); }
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
-  } while (after && pages < 60);
+  } while (after && pages < 150);
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
   return { orders, lines: saved };
 }
