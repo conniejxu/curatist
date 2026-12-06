@@ -311,10 +311,35 @@ async function exchangeToken(shop: string, sessionToken: string, app: App) {
       subject_token: sessionToken,
       subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
       requested_token_type: "urn:shopify:params:oauth:token-type:offline-access-token",
+      expiring: "1", // Shopify only accepts expiring offline tokens now (1 hour, refreshed with refresh_token)
     }),
   });
   if (!r.ok) throw new Error("Couldn't connect to your store. Reload to try again.");
-  return await r.json() as { access_token: string; scope: string };
+  return await r.json() as Tokens;
+}
+
+type Tokens = { access_token: string; scope: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number };
+const tokenColumns = (t: Tokens, appId: string) => ({
+  access_token: t.access_token, scope: t.scope, refresh_token: t.refresh_token ?? null, app_client_id: appId,
+  token_expires_at: t.expires_in ? new Date(Date.now() + t.expires_in * 1000).toISOString() : null,
+  refresh_expires_at: t.refresh_token_expires_in ? new Date(Date.now() + t.refresh_token_expires_in * 1000).toISOString() : null,
+});
+
+// A usable access token for a stored shop, refreshing it when it is close to expiring. Null if it can't be refreshed.
+async function tokenFor(s: any): Promise<string | null> {
+  if (!s?.access_token || !s.refresh_token) return null;
+  if (s.token_expires_at && new Date(s.token_expires_at).getTime() > Date.now() + 120_000) return s.access_token;
+  const app = APPS.find((a) => a.id === s.app_client_id);
+  if (!app) return null;
+  const r = await fetch(`https://${s.shop}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ client_id: app.id, client_secret: app.secret, grant_type: "refresh_token", refresh_token: s.refresh_token }),
+  });
+  if (!r.ok) { console.error("refresh failed", s.shop, r.status); return null; }
+  const t = await r.json() as Tokens;
+  await db.from("curatist_shops").update(tokenColumns(t, app.id)).eq("shop", s.shop);
+  return t.access_token;
 }
 
 async function gql(shop: string, token: string, query: string, variables: Record<string, unknown> = {}) {
@@ -438,9 +463,11 @@ async function webhook(req: Request) {
   } else if (topic === "customers/data_request") {
     // We keep only what the merchant typed on returns (customer name). Nothing to send automatically.
   } else if (topic.startsWith("orders/") && s?.access_token) {
+    const tok = await tokenFor(s);
+    if (!tok) return new Response("ok");
     const tags: string = Array.isArray(body.tags) ? body.tags.join(", ") : (body.tags ?? "");
     if (tags.includes("Shopify Collective")) {
-      const d: any = await gql(shop, s.access_token, `query($id: ID!) { order(id: $id) { ${ORDER_FIELDS} } }`, { id: body.admin_graphql_api_id });
+      const d: any = await gql(shop, tok, `query($id: ID!) { order(id: $id) { ${ORDER_FIELDS} } }`, { id: body.admin_graphql_api_id });
       if (d.order) await saveOrder(shop, d.order, await partnerVendors(shop));
     }
   }
@@ -491,10 +518,18 @@ Deno.serve(async (req) => {
     const sessionToken = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
     const { shop, app } = await verifySessionToken(sessionToken);
     let s = await loadShop(shop);
-    if (!s?.access_token) {
+    let token = await tokenFor(s);
+    if (token) { /* stored token still good */ }
+    else if (s?.access_token && s.name) {
+      // Installed before, but the token is old (non-expiring) or couldn't refresh: get a fresh expiring pair.
+      const t = await exchangeToken(shop, sessionToken, app);
+      await db.from("curatist_shops").update({ ...tokenColumns(t, app.id), uninstalled_at: null }).eq("shop", shop);
+      token = t.access_token;
+      s = await loadShop(shop);
+    } else {
       const t = await exchangeToken(shop, sessionToken, app);
       const info: any = await gql(shop, t.access_token, `{ shop { name email } }`);
-      await db.from("curatist_shops").upsert({ shop, access_token: t.access_token, scope: t.scope, name: info.shop.name,
+      await db.from("curatist_shops").upsert({ shop, ...tokenColumns(t, app.id), name: info.shop.name,
         email: info.shop.email, uninstalled_at: null, installed_at: new Date().toISOString() });
       await db.from("curatist_settings").upsert({ shop, slug: slugify(info.shop.name) + "-" + crypto.randomUUID().slice(0, 4),
         page_title: `Partner with ${info.shop.name}`, requirements: [
@@ -504,9 +539,9 @@ Deno.serve(async (req) => {
           "Your products have clean photos, sizing, and descriptions",
         ] }, { onConflict: "shop", ignoreDuplicates: true });
       await registerWebhooks(shop, t.access_token);
+      token = t.access_token;
       s = await loadShop(shop);
     }
-    const token = s!.access_token as string;
     const limitFor = (p: string) => PLAN_LIMITS[p] ?? 3;
 
     switch (action) {
