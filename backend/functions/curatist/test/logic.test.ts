@@ -60,3 +60,20 @@ assert.equal(eg.partner, "Elise Galleria");
 assert.ok(eg.grade !== "New");
 assert.ok(eg.flags.includes("No return address on file"));
 console.log("all tests passed");
+
+// Agreed margin is checked on full price: a 30% brand discounted to below cost still meets its margin.
+{
+  const disc = { id: "gid://shopify/Order/9", name: "#9", createdAt: "2026-12-01T10:00:00Z", tags: ["Shopify Collective"],
+    customAttributes: [{ key: "Ramona orders", value: "77" }],
+    lineItems: { nodes: [{ id: "li9", vendor: "Ramona", quantity: 1, originalTotalSet: { shopMoney: { amount: "50" } },
+      discountAllocations: [{ allocatedAmountSet: { shopMoney: { amount: "15" } } }], variant: { inventoryItem: { unitCost: { amount: "35" } } } }] },
+    fulfillmentOrders: { nodes: [] }, fulfillments: [], refunds: [] };
+  const [l] = parseOrder(disc);
+  assert.deepEqual([l.revenue, l.list_price, l.cost], [35, 50, 35]);
+  const [c] = scorecards([l], [{ name: "Ramona", tier: "standard" }], [], { standard_margin: 30 }, new Date("2026-12-05T00:00:00Z"));
+  assert.equal(c.margin_pct, 30);
+  assert.ok(!c.flags.some((f: string) => f.startsWith("Margin")));
+  assert.equal(c.profit, 0);
+}
+console.log("discount margin test passed");
+

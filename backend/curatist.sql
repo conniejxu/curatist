@@ -118,3 +118,5 @@ alter table curatist_shops add column if not exists refresh_token text;
 alter table curatist_shops add column if not exists token_expires_at timestamptz;
 alter table curatist_shops add column if not exists refresh_expires_at timestamptz;
 alter table curatist_shops add column if not exists app_client_id text;
+-- Dec 6 2026: full retail price per partner line, so agreed margins are checked before discounts.
+alter table curatist_order_lines add column if not exists list_price numeric;

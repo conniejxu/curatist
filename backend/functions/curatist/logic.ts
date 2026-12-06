@@ -10,7 +10,8 @@ export type OrderLine = {
   fulfilled_at: string | null;
   cancelled_at: string | null;
   units: number;
-  revenue: number;
+  revenue: number;               // what the customer paid for these items, after discounts
+  list_price: number;            // full retail price before discounts (agreed margins are set on this)
   cost: number;
   partner_shipping: number;
   refunded: number;
@@ -110,7 +111,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
       lines.set(name, {
         order_id: order.id, order_name: order.name, partner: name, supplier_order: s?.supplierOrder ?? null,
         created_at: order.createdAt, fulfilled_at: null, cancelled_at: order.cancelledAt ?? null,
-        units: 0, revenue: 0, cost: 0, partner_shipping: s?.shipping ?? 0, refunded: 0,
+        units: 0, revenue: 0, list_price: 0, cost: 0, partner_shipping: s?.shipping ?? 0, refunded: 0,
         fulfillment_status: order.displayFulfillmentStatus ?? "",
       });
     }
@@ -126,6 +127,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     const disc = (li.discountAllocations ?? []).reduce((a: number, d: any) => a + money(d.allocatedAmountSet?.shopMoney?.amount), 0);
     l.units += qty;
     l.revenue += money(li.originalTotalSet?.shopMoney?.amount) - disc;
+    l.list_price += money(li.originalTotalSet?.shopMoney?.amount);
     l.cost += money(li.variant?.inventoryItem?.unitCost?.amount) * qty;
     l.refunded += refundedBy.get(li.id) ?? 0;
     const f = fulfilledAt.get(li.id);
@@ -138,6 +140,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
   for (const l of lines.values()) {
     l.fulfilled_at = firstFulfillByPartner.get(l.partner) ?? (fulfilledAt.size === 0 ? anyFulfillment : null);
     l.revenue = round(l.revenue);
+    l.list_price = round(l.list_price);
     l.cost = round(l.cost);
     l.refunded = round(l.refunded);
   }
@@ -189,7 +192,9 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
     const revenue = sum(live, "revenue"), cost = sum(live, "cost"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
     const returnCosts = R.reduce((a, r) => a + Number(r.label_cost ?? 0) - Number(r.fee ?? 0), 0);
     const profit = revenue - refunded - cost - ship - returnCosts;
-    const margin = revenue > 0 ? ((revenue - cost) / revenue) * 100 : null;
+    // Agreed margins are set on full retail price, so compare before your discounts (older rows fall back to revenue).
+    const list = live.reduce((a, l: any) => a + Number(l.list_price ?? l.revenue ?? 0), 0);
+    const margin = list > 0 ? ((list - cost) / list) * 100 : null;
     const agreed = p.margin_pct != null ? Number(p.margin_pct) : (p.tier === "custom" ? null : tierDefault(p.tier ?? "standard"));
 
     const shipped = live.filter((l) => l.fulfilled_at);
