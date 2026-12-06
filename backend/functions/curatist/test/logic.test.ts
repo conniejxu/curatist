@@ -89,11 +89,23 @@ console.log("collective margin tests passed");
 // supplierForProduct
 {
   const { supplierForProduct } = await import("../logic.ts");
-  const known = new Map([["come here buddy", "Come Here Buddy"], ["chb", "Come Here Buddy"]]);
+  const known = new Map([["comeherebuddy", "Come Here Buddy"], ["chb", "Come Here Buddy"]]);
   const eq = (a: unknown, b: unknown, m: string) => { if (a !== b) throw new Error(`${m}: ${a} !== ${b}`); };
   eq(supplierForProduct(["Come Here Buddy"], "CHB", known), "Come Here Buddy", "known tag");
   eq(supplierForProduct(["dog", "sale"], "chb", known), "Come Here Buddy", "known vendor");
   eq(supplierForProduct(["New Brand"], "NB", known), "New Brand", "lone tag");
   eq(supplierForProduct(["a", "b"], "Vendor Co", known), "Vendor Co", "vendor fallback");
   console.log("supplier tests passed");
+}
+
+// brand name merging
+{
+  const { brandKey, nicerName, supplierForProduct } = await import("../logic.ts");
+  const eq = (a: unknown, b: unknown, m: string) => { if (a !== b) throw new Error(`${m}: ${a} !== ${b}`); };
+  eq(brandKey("Pruff Pets"), brandKey("PruffPets"), "spacing");
+  eq(brandKey("FURLOU "), brandKey("Furlou"), "case and trailing space");
+  eq(nicerName("MODERNBEAST", "Modernbeast"), "Modernbeast", "prefer mixed case");
+  eq(nicerName("Tuft + Paw", "tuft + paw"), "Tuft + Paw", "keep mixed case");
+  eq(supplierForProduct(["SAINT RUE"], null, new Map([[brandKey("Saint Rue"), "Saint Rue"]])), "Saint Rue", "known by key");
+  console.log("brand merge tests passed");
 }

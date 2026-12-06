@@ -257,11 +257,20 @@ export function collectiveMargin(variants: { price: unknown; cost: unknown }[]):
 }
 
 
+// Brand names show up with different case and spacing ("Tuft + Paw", "tuft + paw", "PruffPets"); compare on this key.
+export const brandKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
 // Which Collective supplier a product belongs to. Collective tags imported products with the supplier's store name;
-// prefer a tag that is already a known partner, then a lone extra tag, then the vendor.
+// prefer a tag that is already a known partner, then a lone extra tag, then the vendor. known is keyed by brandKey.
 export function supplierForProduct(tags: string[], vendor: string | null, known: Map<string, string>): string | null {
-  for (const t of tags) { const k = known.get(t.toLowerCase()); if (k) return k; }
-  if (vendor) { const k = known.get(vendor.toLowerCase()); if (k) return k; }
-  if (tags.length === 1) return tags[0];
-  return vendor || null;
+  for (const t of tags) { const k = known.get(brandKey(t)); if (k) return k; }
+  if (vendor) { const k = known.get(brandKey(vendor)); if (k) return k; }
+  if (tags.length === 1) return tags[0].trim();
+  return vendor?.trim() || null;
+}
+
+// Of several spellings of one brand, show the one that isn't all caps or all lowercase, if there is one.
+export function nicerName(a: string, b: string): string {
+  const plain = (x: string) => x === x.toUpperCase() || x === x.toLowerCase();
+  return plain(a) && !plain(b) ? b : a;
 }

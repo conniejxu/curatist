@@ -272,13 +272,22 @@ export function collectiveMargin(variants: { price: unknown; cost: unknown }[]):
 }
 
 
+// Brand names show up with different case and spacing ("Tuft + Paw", "tuft + paw", "PruffPets"); compare on this key.
+export const brandKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
 // Which Collective supplier a product belongs to. Collective tags imported products with the supplier's store name;
-// prefer a tag that is already a known partner, then a lone extra tag, then the vendor.
+// prefer a tag that is already a known partner, then a lone extra tag, then the vendor. known is keyed by brandKey.
 export function supplierForProduct(tags: string[], vendor: string | null, known: Map<string, string>): string | null {
-  for (const t of tags) { const k = known.get(t.toLowerCase()); if (k) return k; }
-  if (vendor) { const k = known.get(vendor.toLowerCase()); if (k) return k; }
-  if (tags.length === 1) return tags[0];
-  return vendor || null;
+  for (const t of tags) { const k = known.get(brandKey(t)); if (k) return k; }
+  if (vendor) { const k = known.get(brandKey(vendor)); if (k) return k; }
+  if (tags.length === 1) return tags[0].trim();
+  return vendor?.trim() || null;
+}
+
+// Of several spellings of one brand, show the one that isn't all caps or all lowercase, if there is one.
+export function nicerName(a: string, b: string): string {
+  const plain = (x: string) => x === x.toUpperCase() || x === x.toLowerCase();
+  return plain(a) && !plain(b) ? b : a;
 }
 
 // ===== end logic.ts =====
@@ -426,11 +435,12 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
   const { data: partners } = await db.from("curatist_partners").select("name,vendors").eq("shop", shop);
   const known = new Map<string, string>();
   for (const p of partners ?? []) {
-    known.set(p.name.toLowerCase(), p.name);
-    for (const v of [...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]) known.set(String(v).toLowerCase(), p.name);
+    known.set(brandKey(p.name), p.name);
+    for (const v of [...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]) known.set(brandKey(String(v)), p.name);
   }
-  const self = String((await loadShop(shop))?.name ?? "").toLowerCase();
+  const self = String((await loadShop(shop))?.name ?? "");
   const bySupplier = new Map<string, { price: unknown; cost: unknown }[]>();
+  const names = new Map<string, string>();
   let after: string | null = null, pages = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String) { products(first: 50, after: $after, query: "tag:'Shopify Collective'") {
@@ -439,10 +449,18 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
     for (const pr of d.products.nodes) {
       const tags: string[] = (pr.tags ?? []).filter((t: string) => t.toLowerCase() !== "shopify collective");
       const supplier = supplierForProduct(tags, pr.vendor, known);
-      if (!supplier || supplier.toLowerCase() === self) continue;
-      const list = bySupplier.get(supplier) ?? [];
+      if (!supplier || brandKey(supplier) === brandKey(self)) continue;
+      // New brands: merge spellings that differ only in case or spacing, keeping the nicer one.
+      let name = supplier;
+      if (!known.has(brandKey(supplier))) {
+        const prev = names.get(brandKey(supplier));
+        name = prev ? nicerName(prev, supplier) : supplier;
+        if (prev && prev !== name) { bySupplier.set(name, bySupplier.get(prev) ?? []); bySupplier.delete(prev); }
+        names.set(brandKey(supplier), name);
+      }
+      const list = bySupplier.get(name) ?? [];
       for (const x of pr.variants.nodes) list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
-      bySupplier.set(supplier, list);
+      bySupplier.set(name, list);
     }
     after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
     pages++;

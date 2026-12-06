@@ -10,7 +10,7 @@
 //   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { collectiveMargin, parseOrder, scorecards, supplierForProduct, type OrderLine } from "./logic.ts";
+import { brandKey, collectiveMargin, nicerName, parseOrder, scorecards, supplierForProduct, type OrderLine } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -155,11 +155,12 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
   const { data: partners } = await db.from("curatist_partners").select("name,vendors").eq("shop", shop);
   const known = new Map<string, string>();
   for (const p of partners ?? []) {
-    known.set(p.name.toLowerCase(), p.name);
-    for (const v of [...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]) known.set(String(v).toLowerCase(), p.name);
+    known.set(brandKey(p.name), p.name);
+    for (const v of [...(p.vendors ?? []), ...(seen.get(p.name) ?? [])]) known.set(brandKey(String(v)), p.name);
   }
-  const self = String((await loadShop(shop))?.name ?? "").toLowerCase();
+  const self = String((await loadShop(shop))?.name ?? "");
   const bySupplier = new Map<string, { price: unknown; cost: unknown }[]>();
+  const names = new Map<string, string>();
   let after: string | null = null, pages = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String) { products(first: 50, after: $after, query: "tag:'Shopify Collective'") {
@@ -168,10 +169,18 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
     for (const pr of d.products.nodes) {
       const tags: string[] = (pr.tags ?? []).filter((t: string) => t.toLowerCase() !== "shopify collective");
       const supplier = supplierForProduct(tags, pr.vendor, known);
-      if (!supplier || supplier.toLowerCase() === self) continue;
-      const list = bySupplier.get(supplier) ?? [];
+      if (!supplier || brandKey(supplier) === brandKey(self)) continue;
+      // New brands: merge spellings that differ only in case or spacing, keeping the nicer one.
+      let name = supplier;
+      if (!known.has(brandKey(supplier))) {
+        const prev = names.get(brandKey(supplier));
+        name = prev ? nicerName(prev, supplier) : supplier;
+        if (prev && prev !== name) { bySupplier.set(name, bySupplier.get(prev) ?? []); bySupplier.delete(prev); }
+        names.set(brandKey(supplier), name);
+      }
+      const list = bySupplier.get(name) ?? [];
       for (const x of pr.variants.nodes) list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
-      bySupplier.set(supplier, list);
+      bySupplier.set(name, list);
     }
     after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
     pages++;
