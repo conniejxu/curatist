@@ -21,7 +21,7 @@ h2{font:400 24px/1.15 Newsreader,serif;color:var(--ink);margin:0 0 8px;text-wrap
 h3{font:600 14px/1.3 Montserrat,sans-serif;margin:0 0 4px}
 p{margin:0 0 10px;text-wrap:pretty}
 .lead{color:var(--mute);margin-bottom:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 14px;overflow-x:auto}
 .row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px;border-bottom:1px solid var(--line);padding-bottom:10px}
 .tab{font:inherit;font-weight:500;background:none;border:0;border-radius:999px;padding:7px 14px;color:var(--mute);cursor:pointer}
@@ -33,7 +33,7 @@ p{margin:0 0 10px;text-wrap:pretty}
 .b:disabled{opacity:.5;cursor:default}
 .meta{color:var(--mute);font-size:12.5px}
 .err{color:var(--bad)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
 .stat{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 14px}
 .stat div{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
 .stat b{display:block;font:400 26px/1.1 Newsreader,serif;color:var(--ink)}
@@ -50,7 +50,7 @@ tr.click{cursor:pointer}tr.click:hover td{background:#faf7f2}
 input,select,textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fff;color:var(--text)}
 textarea{min-height:70px}
 label{display:block;font-size:12.5px;font-weight:600;margin:10px 0 4px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;align-items:end}
 dialog{border:0;border-radius:18px;padding:0;max-width:620px;width:94vw;box-shadow:0 20px 60px rgba(0,0,0,.18)}
 dialog .card{margin:0;border:0}
 dialog::backdrop{background:rgba(30,25,20,.35)}
@@ -63,7 +63,7 @@ dialog::backdrop{background:rgba(30,25,20,.35)}
 .lock{background:var(--soft);border-radius:14px;padding:14px 16px;margin:0 0 14px}
 .neg{color:var(--bad)}
 .num{text-align:right;white-space:nowrap}
-@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}}
+@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}.tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.tab{flex:none}.alert{grid-template-columns:auto 1fr}.alert .acts{grid-column:2;justify-content:flex-start}}
 </style>
 </head>
 <body>
@@ -243,9 +243,9 @@ async function overview() {
     <div><b>${flagged.length}</b><span class="meta">Partners need a look</span></div>
   </div>
   <div class="grid">${shown.filter(c => c.orders).map(card).join('') || '<div class="card empty">No partner orders in this window.</div>'}</div>
-  ${quiet.length ? `<div class="card" style="margin-top:14px"><h3>No orders in the last ${days} days <span class="meta">· ${quiet.length} brands</span></h3>
+  ${quiet.length ? `<div class="card" style="margin-top:14px"><h3>No orders in the last ${days} days <span class="meta">· ${quiet.length} brand${quiet.length === 1 ? '' : 's'}</span></h3>
     <table><tr><th>Brand</th><th>Margin</th><th>Return address</th></tr>${quiet.map(c => `<tr><td>${esc(c.partner)}</td><td>${c.agreed_margin != null ? Math.round(c.agreed_margin) + '% <span class="meta">' + (c.agreed_source === 'collective' ? 'set in Collective' : c.agreed_source === 'yours' ? 'yours' : 'tier') + '</span>' : '–'}</td><td>${c.flags.some(f => /return address/i.test(f)) ? '<span class="meta">Missing</span>' : 'On file'}</td></tr>`).join('')}</table></div>` : ''}
-  <p class="meta" style="margin-top:14px">Profit = sales, less refunds, what you pay the partner, their shipping charge, and return label costs net of return fees. Grades weigh on-time shipping (50%), cancellations, refunds, and orders still waiting to ship. Partners need 3 orders for a grade.</p>`;
+  <p class="meta" style="margin-top:14px">Profit is sales, less refunds, what you pay the partner (less anything returned or cancelled), their shipping charge, and older return label costs. Grades weigh on-time shipping (50%), cancellations, refunds, and orders still waiting to ship. Partners need 3 orders for a grade.</p>`;
   document.getElementById('days').onchange = e => { days = +e.target.value; overview().catch(fail); };
   wirePlans();
   out.querySelectorAll('[data-p]').forEach(b => b.onclick = () => partnerOrders(b.dataset.p));
@@ -259,7 +259,7 @@ function card(c) {
       <span>Profit</span><span style="color:${c.profit < 0 ? 'var(--bad)' : 'inherit'}">${$m(c.profit)}</span>
       <span>Margin</span><span>${pct(c.margin_pct)}${c.agreed_margin != null ? ` <span class="meta">(${c.agreed_source === 'collective' ? 'set in Collective' : 'agreed'} ${Math.round(c.agreed_margin)}%)</span>` : ''}</span>
       <span>Ships in</span><span>${c.avg_ship_days == null ? '–' : c.avg_ship_days.toFixed(1) + ' days'} · ${pct(c.on_time_pct)} on time</span>
-      <span>Cancelled · Refunded</span><span>${c.cancel_pct}% · ${c.refund_pct}%</span>
+      <span>Cancels, refunds</span><span>${c.cancel_pct}% · ${c.refund_pct}%</span>
       <span>Their shipping</span><span>${$m(c.partner_shipping)}</span>
     </div>
     ${c.flags.map(f => `<p class="flag">• ${esc(f)}</p>`).join('')}
@@ -300,14 +300,14 @@ function editPartner(p) {
   modal(`<h2>${isNew ? 'Add a partner' : esc(p.name)}</h2>
     <form id="pf">
     ${isNew ? `<label>Brand name, exactly as it shows on Collective orders</label><input name="name" required>` : ''}
-    <div class="two"><div><label>Tier</label><select name="tier">${['standard', 'valued', 'custom'].map(t => `<option ${p.tier === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="two"><div><label>Tier</label><select name="tier">${['standard', 'valued', 'custom'].map(t => `<option value="${t}" ${p.tier === t ? 'selected' : ''}>${t[0].toUpperCase() + t.slice(1)}</option>`).join('')}</select></div>
     <div><label>Agreed margin % (blank uses the margin set in Collective)</label><input name="margin_pct" type="number" step="0.5" value="${p.margin_pct ?? ''}"></div></div>
     <label>Warn me below this margin % (blank uses your setting, ${esc(S.settings.min_margin ?? 20)}%)</label><input name="min_margin" type="number" step="0.5" value="${p.min_margin ?? ''}">
     <div class="two"><div><label>Contact name</label><input name="contact_name" value="${esc(p.contact_name || '')}"></div>
     <div><label>Contact email</label><input name="contact_email" type="email" value="${esc(p.contact_email || '')}"></div></div>
     <label>Return address</label><textarea name="return_address">${esc(p.return_address || '')}</textarea>
     <div class="two"><div><label>Ships to</label><input name="ships_to" placeholder="e.g. US only" value="${esc(p.ships_to || '')}"></div>
-    <div><label>Status</label><select name="status">${['active', 'paused', 'ended'].map(t => `<option ${p.status === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div></div>
+    <div><label>Status</label><select name="status">${['active', 'paused', 'ended'].map(t => `<option value="${t}" ${p.status === t ? 'selected' : ''}>${t[0].toUpperCase() + t.slice(1)}</option>`).join('')}</select></div></div>
     <label>Product vendor names (comma separated, for orders with several brands)</label><input name="vendors" value="${esc((p.vendors || []).join(', '))}">
     <label>Notes</label><textarea name="notes">${esc(p.notes || '')}</textarea>
     <p style="margin-top:14px"><button class="b">Save</button> <button type="button" class="b ghost" onclick="this.closest('dialog').close()">Cancel</button></p></form>`);
