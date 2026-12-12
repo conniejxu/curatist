@@ -40,6 +40,26 @@ Scorecard grade: on-time shipping 50%, cancellations 20%, refunds 15%, orders st
 4. **Shopify App Pricing:** plans `free` $0 (3 partners), `starter` $29 (15), `growth` $79 (50), `pro` $149 (unlimited); brand plan later. The server reads the active plan name to set the partner limit.
 5. Install on Elise Galleria (main retailer test) and Fur Elise, press "Get my scorecards", and compare a few orders by hand.
 
+## Dec 12, 2026: profit and partner alerts
+
+The app now leads with money and problems, not grades.
+
+- **Alerts tab:** orders not shipped in time, open chargebacks, orders that lost money, high refund rates, partner price increases, your price dropping, products under your margin, items that lose money once partner shipping is added, and partner products going off sale (a likely disconnect). Each partner group has a ready-to-send email. Alerts about live problems clear themselves once fixed.
+- **Profit tab:** one row per order and partner: sales, refunds, what you paid the partner, return costs, lost chargebacks, profit. Matched to the Shopify Payments balance (`SHOPIFY_COLLECTIVE_DEBIT` and reversals) when the store grants `read_shopify_payments_payouts`; otherwise estimated from partner price plus shipping, less returned or cancelled items. CSV export.
+- **Margins tab:** every partner product, lowest margin first, plus recent price changes. The catalog is compared with the last copy on every refresh.
+- **Returns desk removed** from the app (Collective handles returns natively). Old return rows still count in profit.
+- **Plans by monthly Collective orders:** `free` (25, scorecards, profit, late alerts), `plus` $19 (300, everything), `pro` $49 (unlimited). Old `starter`/`growth` names still map to Plus limits. Private copies get Pro.
+- **Refresh:** on every order webhook (alerts only), when the app opens and the last read is over 12 hours old, and daily through pg_cron (`action: "cron"` with `x-cron-secret`).
+
+Deploy order (nothing here is live until these run):
+1. Run `backend/curatist-profit-alerts.sql` in Supabase.
+2. Add function secret `CURATIST_CRON_SECRET`, deploy `bundle.ts` as function `curatist`, then schedule the cron job at the bottom of the SQL file.
+3. Add `read_shopify_payments_payouts` to each app version (public app via `shopify-cli`, private copies in the Dev Dashboard). Stores approve the new scope the next time they open the app.
+4. Merge the pages (index.html, eg.html, fe.html) last, since they call the new actions.
+5. Shopify App Pricing plans: `free` $0, `plus` $19, `pro` $49, 14-day trial on paid.
+
+Tests: `node --experimental-strip-types backend/functions/curatist/test/profit.test.ts`.
+
 ## Next round ideas
 
 Automatic return labels, partner email reminders for late orders, brand-side view (stockist performance, $39 Brand plan), Collective product-page mapping, and an "AI shopping ready" check of partner catalogs.

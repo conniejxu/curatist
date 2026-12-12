@@ -11,7 +11,6 @@
 //   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-
 // ===== logic.ts (inlined for the dashboard editor) =====
 // Pure logic for The Curatist: turning Collective orders into per-partner lines, and lines into scorecards.
 // No network or database here, so it can be tested on its own (see test/logic.test.ts).
@@ -31,6 +30,8 @@ export type OrderLine = {
   partner_shipping: number;
   refunded: number;
   fulfillment_status: string;
+  dispute_status: string | null; // worst chargeback or inquiry status on the order (NEEDS_RESPONSE, UNDER_REVIEW, LOST, ...)
+  cost_recovered: number;        // partner price you get back for items returned or cancelled (Collective reverses that charge)
 };
 
 const money = (v: unknown) => {
@@ -116,9 +117,12 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     .map((f: any) => f.createdAt).sort()[0] ?? null;
 
   const refundedBy = new Map<string, number>();
+  const backQty = new Map<string, number>(); // units returned or cancelled: the partner refunds their price for these
   for (const r of order.refunds ?? []) for (const n of r.refundLineItems?.nodes ?? []) {
     const id = n.lineItem?.id;
-    if (id) refundedBy.set(id, (refundedBy.get(id) ?? 0) + money(n.subtotalSet?.shopMoney?.amount));
+    if (!id) continue;
+    refundedBy.set(id, (refundedBy.get(id) ?? 0) + money(n.subtotalSet?.shopMoney?.amount));
+    if (n.restockType === "RETURN" || n.restockType === "CANCEL") backQty.set(id, (backQty.get(id) ?? 0) + Number(n.quantity ?? 0));
   }
 
   const lines = new Map<string, OrderLine>();
@@ -129,7 +133,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
         order_id: order.id, order_name: order.name, partner: name, supplier_order: s?.supplierOrder ?? null,
         created_at: order.createdAt, fulfilled_at: null, cancelled_at: order.cancelledAt ?? null,
         units: 0, revenue: 0, list_price: 0, cost: 0, partner_shipping: s?.shipping ?? 0, refunded: 0,
-        fulfillment_status: order.displayFulfillmentStatus ?? "",
+        fulfillment_status: order.displayFulfillmentStatus ?? "", dispute_status: disputeStatus(order.disputes), cost_recovered: 0,
       });
     }
     return lines.get(name)!;
@@ -150,6 +154,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     l.revenue += money(li.originalTotalSet?.shopMoney?.amount) - disc;
     l.list_price += money(li.originalTotalSet?.shopMoney?.amount);
     l.cost += money(li.variant?.inventoryItem?.unitCost?.amount) * qty;
+    l.cost_recovered += money(li.variant?.inventoryItem?.unitCost?.amount) * Math.min(qty, backQty.get(li.id) ?? 0);
     l.refunded += refundedBy.get(li.id) ?? 0;
     const f = fulfilledAt.get(li.id);
     if (f) {
@@ -164,6 +169,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     l.list_price = round(l.list_price);
     l.cost = round(l.cost);
     l.refunded = round(l.refunded);
+    l.cost_recovered = round(l.cost_recovered);
   }
   // A supplier listed on the order with no matching items still gets a line, so shipping and timing count.
   for (const s of sups) lineFor(s.name);
@@ -211,12 +217,13 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
     const R = returns.filter((r) => r.partner === name);
     const live = L.filter((l) => !l.cancelled_at);
     const sum = (arr: any[], k: string) => arr.reduce((a, x) => a + Number(x[k] ?? 0), 0);
-    const revenue = sum(live, "revenue"), cost = sum(live, "cost"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
+    const revenue = sum(live, "revenue"), cost = sum(live, "cost") - sum(live, "cost_recovered"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
     const returnCosts = R.reduce((a, r) => a + Number(r.label_cost ?? 0) - Number(r.fee ?? 0), 0);
     const profit = revenue - refunded - cost - ship - returnCosts;
     // Agreed margins are set on full retail price, so compare before your discounts (older rows fall back to revenue).
     const list = live.reduce((a, l: any) => a + Number(l.list_price ?? l.revenue ?? 0), 0);
-    const margin = list > 0 ? ((list - cost) / list) * 100 : null;
+    const grossCost = sum(live, "cost");
+    const margin = list > 0 ? ((list - grossCost) / list) * 100 : null;
     // Agreed margin: one you typed for this partner, else the margin set in Collective (from its product prices and costs), else your tier default.
     const agreed = p.margin_pct != null ? Number(p.margin_pct)
       : p.collective_margin != null ? Number(p.collective_margin)
@@ -290,7 +297,281 @@ export function nicerName(a: string, b: string): string {
   return plain(a) && !plain(b) ? b : a;
 }
 
+// ===== Profit, margin watch, and alerts (Dec 12, 2026 rework) =====
+
+// Disputes: the order may carry several. Show the one that matters most.
+const DISPUTE_RANK = ["LOST", "ACCEPTED", "NEEDS_RESPONSE", "UNDER_REVIEW", "CHARGE_REFUNDED", "WON"];
+export function disputeStatus(disputes: any): string | null {
+  const list: string[] = (Array.isArray(disputes) ? disputes : []).map((d: any) => String(d?.status ?? "").toUpperCase()).filter(Boolean);
+  if (!list.length) return null;
+  return [...list].sort((a, b) => (DISPUTE_RANK.indexOf(a) + 99) % 99 - (DISPUTE_RANK.indexOf(b) + 99) % 99)[0];
+}
+export const disputeLost = (s: string | null | undefined) => s === "LOST" || s === "ACCEPTED";
+export const disputeOpen = (s: string | null | undefined) => s === "NEEDS_RESPONSE" || s === "UNDER_REVIEW";
+
+export type LedgerRow = {
+  order_id: string; order_name: string; partner: string; supplier_order: string | null; created_at: string;
+  status: string;            // shipped | waiting | cancelled
+  sales: number;             // customer paid for this partner's items, after discounts
+  refunded: number;
+  supplier_charge: number;   // what Collective took from your balance for this partner: matched from payouts when we can, else estimated
+  matched: boolean;          // true when supplier_charge comes from your Shopify Payments balance, not an estimate
+  cost: number; partner_shipping: number;
+  return_costs: number;      // label costs less return fees you kept (from returns logged before Dec 2026)
+  dispute: string | null;
+  dispute_loss: number;      // sales lost to a chargeback you lost or accepted
+  profit: number;
+  margin_pct: number | null; // profit as a share of sales
+};
+
+// One row per order and partner: what that order made you after everything Collective and the partner cost you.
+// payouts (optional): order id -> net amount Collective took from your balance for the whole order (debits less reversals).
+export function ledger(lines: any[], returns: any[] = [], payouts: Record<string, number> = {}): LedgerRow[] {
+  // An order's charge is shared across its partners in proportion to each one's estimated charge.
+  const estByOrder = new Map<string, number>();
+  for (const l of lines) if (!l.cancelled_at) {
+    estByOrder.set(l.order_id, (estByOrder.get(l.order_id) ?? 0) + Math.max(0, Number(l.cost ?? 0) + Number(l.partner_shipping ?? 0) - Number(l.cost_recovered ?? 0)));
+  }
+  const retCost = new Map<string, number>();
+  for (const r of returns) {
+    if (!r.order_id || !r.partner) continue;
+    const k = r.order_id + "|" + r.partner;
+    retCost.set(k, (retCost.get(k) ?? 0) + Number(r.label_cost ?? 0) - Number(r.fee ?? 0));
+  }
+  return lines.map((l) => {
+    const cancelled = !!l.cancelled_at;
+    const sales = cancelled ? 0 : Number(l.revenue ?? 0);
+    const refunded = cancelled ? 0 : Number(l.refunded ?? 0);
+    const cost = cancelled ? 0 : Number(l.cost ?? 0);
+    const ship = cancelled ? 0 : Number(l.partner_shipping ?? 0);
+    const recovered = cancelled ? 0 : Math.min(cost, Number(l.cost_recovered ?? 0));
+    const est = Math.max(0, cost + ship - recovered);
+    const paid = payouts[l.order_id];
+    const matched = paid != null;
+    const total = estByOrder.get(l.order_id) ?? 0;
+    const share = !matched ? 0 : total > 0 ? est / total : 1 / lines.filter((x) => x.order_id === l.order_id).length;
+    const charge = matched ? paid * share : est;
+    const rc = retCost.get(l.order_id + "|" + l.partner) ?? 0;
+    // A lost chargeback takes back what the customer paid; refunds already counted are not taken twice.
+    const disputeLoss = disputeLost(l.dispute_status) ? Math.max(0, sales - refunded) : 0;
+    const profit = sales - refunded - charge - rc - disputeLoss;
+    return {
+      order_id: l.order_id, order_name: l.order_name, partner: l.partner, supplier_order: l.supplier_order ?? null,
+      created_at: l.created_at, status: cancelled ? "cancelled" : l.fulfilled_at ? "shipped" : "waiting",
+      sales: round(sales), refunded: round(refunded), supplier_charge: round(charge), matched, cost: round(cost), partner_shipping: round(ship),
+      return_costs: round(rc), dispute: l.dispute_status ?? null, dispute_loss: round(disputeLoss), profit: round(profit),
+      margin_pct: sales > 0 ? round((profit / sales) * 100) : null,
+    };
+  }).sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+}
+
+export function ledgerTotals(rows: LedgerRow[]) {
+  const t = { orders: 0, sales: 0, refunded: 0, supplier_charge: 0, return_costs: 0, dispute_loss: 0, profit: 0, losing_orders: 0, matched_orders: 0 };
+  const matched = new Set<string>();
+  const ids = new Set<string>();
+  for (const r of rows) {
+    if (r.status !== "cancelled") ids.add(r.order_id);
+    t.sales += r.sales; t.refunded += r.refunded; t.supplier_charge += r.supplier_charge;
+    t.return_costs += r.return_costs; t.dispute_loss += r.dispute_loss; t.profit += r.profit;
+    if (r.status !== "cancelled" && r.profit < 0) t.losing_orders++;
+    if (r.matched && r.status !== "cancelled") matched.add(r.order_id);
+  }
+  t.orders = ids.size;
+  t.matched_orders = matched.size;
+  for (const k of ["sales", "refunded", "supplier_charge", "return_costs", "dispute_loss", "profit"] as const) t[k] = round(t[k]);
+  return { ...t, margin_pct: t.sales > 0 ? round((t.profit / t.sales) * 100) : null };
+}
+
+const csvCell = (v: unknown) => {
+  const s = v == null ? "" : String(v);
+  // Quote anything with commas, quotes, or line breaks, and stop spreadsheet formulas from running.
+  const safe = /^[=+\-@]/.test(s) && isNaN(Number(s)) ? "'" + s : s;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+export function ledgerCsv(rows: LedgerRow[]): string {
+  const head = ["Order", "Date", "Partner", "Partner order", "Status", "Sales", "Refunded", "Partner price", "Partner shipping",
+    "Supplier charge", "Charge source", "Return costs", "Chargeback", "Chargeback loss", "Profit", "Margin %"];
+  const body = rows.map((r) => [r.order_name, r.created_at.slice(0, 10), r.partner, r.supplier_order, r.status, r.sales, r.refunded,
+    r.cost, r.partner_shipping, r.supplier_charge, r.matched ? "Shopify Payments" : "Estimated", r.return_costs, r.dispute ?? "", r.dispute_loss, r.profit, r.margin_pct ?? ""]);
+  return [head, ...body].map((row) => row.map(csvCell).join(",")).join("\n");
+}
+
+// ----- Margin watch -----
+export type CatalogItem = {
+  variant_id: string; product_id: string; partner: string; title: string;
+  price: number; cost: number | null; status: string; // ACTIVE | DRAFT | ARCHIVED | GONE
+};
+export type Alert = {
+  key: string;               // stable id, so the same problem isn't raised twice
+  kind: string;              // late | dispute | losing_order | refunds | cost_up | price_down | below_floor | ship_loss | removed
+  live: boolean;             // true: clears itself once the problem is gone. false: stays until you dismiss it.
+  partner: string;
+  title: string;
+  detail: string;
+  amount: number | null;     // dollars at stake, when there is a number
+  order_id?: string | null;
+  order_name?: string | null;
+  variant_id?: string | null;
+};
+
+const marginOf = (price: number, cost: number | null) => (price > 0 && cost != null && cost > 0 ? ((price - cost) / price) * 100 : null);
+const $ = (n: number) => "$" + (Math.round(n * 100) / 100).toFixed(2).replace(/\.00$/, "");
+
+// Compare the catalog Collective keeps in your store with the last copy we saw.
+// floors: partner name -> lowest margin % you accept for that partner.
+export function catalogAlerts(prev: CatalogItem[], next: CatalogItem[], floors: Record<string, number>, today: string): Alert[] {
+  const out: Alert[] = [];
+  const before = new Map(prev.map((p) => [p.variant_id, p]));
+  const now = new Map(next.map((n) => [n.variant_id, n]));
+  for (const n of next) {
+    const p = before.get(n.variant_id);
+    if (!p || n.status !== "ACTIVE") continue;
+    if (p.cost != null && n.cost != null && n.cost > p.cost + 0.004) {
+      const m = marginOf(n.price, n.cost);
+      out.push({ key: `cost_up:${n.variant_id}:${n.cost}`, kind: "cost_up", live: false, partner: n.partner,
+        title: `${n.partner} raised the price you pay`,
+        detail: `${n.title}: ${$(p.cost)} to ${$(n.cost)}${m != null ? `, your margin is now ${Math.round(m)}%` : ""}.`,
+        amount: round(n.cost - p.cost), variant_id: n.variant_id });
+    }
+    if (n.price < p.price - 0.004) {
+      const m = marginOf(n.price, n.cost);
+      out.push({ key: `price_down:${n.variant_id}:${n.price}`, kind: "price_down", live: false, partner: n.partner,
+        title: `${n.title} now sells for less`,
+        detail: `Your price went from ${$(p.price)} to ${$(n.price)}${m != null ? `, your margin is now ${Math.round(m)}%` : ""}. Collective can change it when ${n.partner} updates their price list.`,
+        amount: round(p.price - n.price), variant_id: n.variant_id });
+    }
+  }
+  // Products that were for sale last time and are now gone or no longer active: the partner may have ended the connection.
+  const goneBy = new Map<string, CatalogItem[]>();
+  for (const p of prev) {
+    if (p.status !== "ACTIVE") continue;
+    const n = now.get(p.variant_id);
+    if (!n || n.status !== "ACTIVE") goneBy.set(p.partner, [...(goneBy.get(p.partner) ?? []), p]);
+  }
+  for (const [partner, items] of goneBy) {
+    const stillActive = next.some((n) => n.partner === partner && n.status === "ACTIVE");
+    const products = new Set(items.map((i) => i.product_id)).size;
+    out.push({ key: `removed:${partner}:${today}`, kind: "removed", live: false, partner,
+      title: stillActive ? `${products} ${partner} product${products === 1 ? " was" : "s were"} taken off sale` : `Every ${partner} product is off sale`,
+      detail: stillActive ? "Removed, archived, or set to draft since the last check." :
+        `${partner} may have ended your Collective connection or paused their price list. Check with them before customers notice.`,
+      amount: null });
+  }
+  // Below your floor right now (clears once fixed).
+  for (const n of next) {
+    if (n.status !== "ACTIVE") continue;
+    const m = marginOf(n.price, n.cost), floor = floors[n.partner];
+    if (m != null && floor != null && m < floor - 0.5) {
+      out.push({ key: `below_floor:${n.variant_id}`, kind: "below_floor", live: true, partner: n.partner,
+        title: `${n.title} is under your ${Math.round(floor)}% margin`,
+        detail: `Sells for ${$(n.price)}, you pay ${$(n.cost!)} (${Math.round(m)}%).`, amount: null, variant_id: n.variant_id });
+    }
+  }
+  return out;
+}
+
+// Items that lose money when they are the only thing in the cart: what you keep is less than the partner's usual shipping charge.
+// avgShip: partner -> average partner shipping charged per order.
+export function shipLossAlerts(items: CatalogItem[], avgShip: Record<string, number>): Alert[] {
+  const out: Alert[] = [];
+  for (const n of items) {
+    const ship = avgShip[n.partner];
+    if (n.status !== "ACTIVE" || n.cost == null || !ship) continue;
+    const keep = n.price - n.cost;
+    if (keep < ship) {
+      out.push({ key: `ship_loss:${n.variant_id}`, kind: "ship_loss", live: true, partner: n.partner,
+        title: `${n.title} loses money on its own`,
+        detail: `You keep ${$(keep)}, but ${n.partner} usually charges ${$(ship)} to ship. Bundle it, raise the price, or set a free shipping minimum.`,
+        amount: round(ship - keep), variant_id: n.variant_id });
+    }
+  }
+  return out;
+}
+
+// ----- Order alerts -----
+export function orderAlerts(lines: any[], settings: any, now: number, payouts: Record<string, number> = {}): Alert[] {
+  const late = Number(settings.fast_ship_days ?? 3);
+  const out: Alert[] = [];
+  const rows = ledger(lines, [], payouts);
+  for (const l of lines) {
+    if (l.cancelled_at) continue;
+    const age = (now - Date.parse(l.created_at)) / 864e5;
+    if (!l.fulfilled_at && age > late && age < 45) {
+      out.push({ key: `late:${l.order_id}:${l.partner}`, kind: "late", live: true, partner: l.partner,
+        title: `${l.order_name} hasn't shipped`, detail: `Placed ${Math.floor(age)} days ago. ${l.partner} order ${l.supplier_order ?? "number not set"}.`,
+        amount: Number(l.revenue ?? 0), order_id: l.order_id, order_name: l.order_name });
+    }
+    if (disputeOpen(l.dispute_status)) {
+      out.push({ key: `dispute:${l.order_id}`, kind: "dispute", live: true, partner: l.partner,
+        title: `Chargeback on ${l.order_name}`,
+        detail: `${l.dispute_status === "NEEDS_RESPONSE" ? "Needs your response" : "Under review"}. Ask ${l.partner} for tracking and delivery proof.`,
+        amount: Number(l.revenue ?? 0), order_id: l.order_id, order_name: l.order_name });
+    }
+  }
+  for (const r of rows) {
+    if (r.status === "cancelled" || r.profit >= 0 || (now - Date.parse(r.created_at)) / 864e5 > 30) continue;
+    out.push({ key: `losing:${r.order_id}:${r.partner}`, kind: "losing_order", live: false, partner: r.partner,
+      title: `${r.order_name} lost ${$(-r.profit)}`,
+      detail: `Sales ${$(r.sales)}, paid to ${r.partner} ${$(r.supplier_charge)}${r.matched ? "" : " (estimated)"}${r.refunded ? `, refunded ${$(r.refunded)}` : ""}${r.dispute_loss ? `, chargeback ${$(r.dispute_loss)}` : ""}.`,
+      amount: -r.profit, order_id: r.order_id, order_name: r.order_name });
+  }
+  // Refund rate over the last 60 days, once a partner has enough orders to mean something.
+  const by = new Map<string, any[]>();
+  for (const l of lines) if (!l.cancelled_at && (now - Date.parse(l.created_at)) / 864e5 <= 60) by.set(l.partner, [...(by.get(l.partner) ?? []), l]);
+  for (const [partner, L] of by) {
+    const refunded = L.filter((l) => Number(l.refunded) > 0).length;
+    if (L.length >= 5 && refunded / L.length >= 0.15) {
+      out.push({ key: `refunds:${partner}`, kind: "refunds", live: true, partner,
+        title: `${partner} refunds are high`, detail: `${refunded} of their last ${L.length} orders had a refund.`,
+        amount: round(L.reduce((a, l) => a + Number(l.refunded ?? 0), 0)) });
+    }
+  }
+  return out;
+}
+
+// ----- Plans -----
+// Plans count Collective orders in the last 30 days. Older plan names from before Dec 2026 still work.
+export const PLANS: Record<string, { orders: number; features: boolean }> = {
+  free: { orders: 25, features: false },
+  plus: { orders: 300, features: true },
+  pro: { orders: Infinity, features: true },
+  starter: { orders: 300, features: true },
+  growth: { orders: 300, features: true },
+};
+export function planFor(name: string | null | undefined) {
+  const k = String(name ?? "free").toLowerCase();
+  return PLANS[k] ? { name: k, ...PLANS[k] } : { name: "free", ...PLANS.free };
+}
+
+// Email to a partner about orders that need them, written so it's ready to send.
+export function partnerEmail(store: string, partner: any, alerts: Alert[]) {
+  const first = String(partner?.contact_name ?? "").trim().split(/\s+/)[0];
+  const late = alerts.filter((a) => a.kind === "late");
+  const disputes = alerts.filter((a) => a.kind === "dispute");
+  const priced = alerts.filter((a) => a.kind === "cost_up" || a.kind === "below_floor");
+  const parts: string[] = [];
+  if (late.length) parts.push(`These orders haven't shipped yet:\n${late.map((a) => `- ${a.order_name}: ${a.detail}`).join("\n")}\nCould you share tracking or a ship date?`);
+  if (disputes.length) parts.push(`A customer opened a chargeback on ${disputes.map((a) => a.order_name).join(", ")}. Could you send the tracking number and delivery confirmation so we can respond?`);
+  if (priced.length) parts.push(`We noticed price changes that leave us below our agreed margin:\n${priced.map((a) => `- ${a.detail}`).join("\n")}\nCould we look at these together?`);
+  const subject = late.length ? `Orders waiting to ship from ${store}` : disputes.length ? `Chargeback help for ${store}` : `A quick question from ${store}`;
+  const body = `Hi${first ? " " + first : ""},\n\n${parts.join("\n\n") || "We wanted to check in about our Collective orders."}\n\nThank you!\n${store}`;
+  return { to: partner?.contact_email ?? "", subject, body };
+}
+
+// Shopify Payments balance rows -> net Collective charge per order (debits are negative amounts, reversals positive).
+export function collectiveChargesByOrder(txns: { type: string; amount: unknown; orderId: string | null }[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const t of txns) {
+    if (!t.orderId) continue;
+    const type = String(t.type).toUpperCase();
+    if (!/^SHOPIFY_(COLLECTIVE|SOURCE)_DEBIT(_REVERSAL)?$/.test(type)) continue;
+    out[t.orderId] = round((out[t.orderId] ?? 0) - money(t.amount));
+  }
+  return out;
+}
+
 // ===== end logic.ts =====
+
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -303,7 +584,9 @@ for (const sfx of ["", "_2", "_3"]) {
 const API = "2026-10";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 
-const PLAN_LIMITS: Record<string, number> = { free: 3, starter: 15, growth: 50, pro: 100000 };
+// Plans (Dec 12, 2026): Free up to 25 Collective orders a month, Plus $19 up to 300, Pro $49 unlimited. See planFor in logic.ts.
+// Daily refresh: pg_cron posts {action: "cron"} with header x-cron-secret = CURATIST_CRON_SECRET.
+const CRON_SECRET = Deno.env.get("CURATIST_CRON_SECRET") ?? "";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -335,7 +618,7 @@ async function verifySessionToken(token: string): Promise<{ shop: string; app: A
   if (!h || !p || !s) throw new Error("Bad session token");
   const claims = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/")));
   const app = APPS.find((a) => a.id === claims.aud);
-  if (!app) throw new Error("Wrong app");
+  if (!app || !app.secret) throw new Error("Wrong app");
   const expect = b64url(await hmac(`${h}.${p}`, app.secret));
   if (!safeEqual(expect, s)) throw new Error("Bad session token");
   const now = Math.floor(Date.now() / 1000);
@@ -401,6 +684,7 @@ async function gql(shop: string, token: string, query: string, variables: Record
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
+  disputes { status }
   customAttributes { key value }
   lineItems(first: 50) { nodes {
     id vendor quantity
@@ -413,7 +697,7 @@ const ORDER_FIELDS = `
     lineItems(first: 50) { nodes { lineItem { id } } }
   } }
   fulfillments(first: 5) { createdAt status fulfillmentLineItems(first: 50) { nodes { lineItem { id } } } }
-  refunds(first: 5) { refundLineItems(first: 50) { nodes { lineItem { id } subtotalSet { shopMoney { amount } } } } }
+  refunds(first: 5) { refundLineItems(first: 50) { nodes { lineItem { id } quantity restockType subtotalSet { shopMoney { amount } } } } }
 `;
 
 async function loadShop(shop: string) {
@@ -441,11 +725,12 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
   const self = String((await loadShop(shop))?.name ?? "");
   const bySupplier = new Map<string, { price: unknown; cost: unknown }[]>();
   const names = new Map<string, string>();
+  const items: CatalogItem[] = [];
   let after: string | null = null, pages = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String) { products(first: 50, after: $after, query: "tag:'Shopify Collective'") {
       pageInfo { hasNextPage endCursor }
-      nodes { vendor tags variants(first: 10) { nodes { price inventoryItem { unitCost { amount } } } } } } }`, { after });
+      nodes { id title status vendor tags variants(first: 10) { nodes { id title price inventoryItem { unitCost { amount } } } } } } }`, { after });
     for (const pr of d.products.nodes) {
       const tags: string[] = (pr.tags ?? []).filter((t: string) => t.toLowerCase() !== "shopify collective");
       const supplier = supplierForProduct(tags, pr.vendor, known);
@@ -459,7 +744,13 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
         names.set(brandKey(supplier), name);
       }
       const list = bySupplier.get(name) ?? [];
-      for (const x of pr.variants.nodes) list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+      for (const x of pr.variants.nodes) {
+        list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+        const cost = x.inventoryItem?.unitCost?.amount;
+        items.push({ variant_id: x.id, product_id: pr.id, partner: name, status: String(pr.status ?? "ACTIVE"),
+          title: x.title && x.title !== "Default Title" ? `${pr.title} (${x.title})` : pr.title,
+          price: Number(x.price ?? 0), cost: cost == null || cost === "" ? null : Number(cost) });
+      }
       bySupplier.set(name, list);
     }
     after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
@@ -471,7 +762,118 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
     const m = collectiveMargin(variants);
     if (m != null) await db.from("curatist_partners").update({ collective_margin: m }).eq("shop", shop).eq("name", name);
   }
+  // A brand renamed while merging spellings: point its items at the final name.
+  for (const it of items) { const n = names.get(brandKey(it.partner)); if (n && !bySupplier.has(it.partner)) it.partner = n; }
+  if (pages < 100) await watchCatalog(shop, items); // only compare full reads, so a cut-off read can't look like removed products
   return { brands: bySupplier.size, added: fresh.length };
+}
+
+// ---------- payout matching ----------
+// What Collective took from your Shopify Payments balance per order (needs the read_shopify_payments_payouts scope;
+// stores without it, or without Shopify Payments, fall back to estimates from partner prices and shipping).
+async function matchPayouts(shop: string, token: string, days: number) {
+  const since = new Date(Date.now() - (days + 14) * 864e5).toISOString().slice(0, 10);
+  const txns: { type: string; amount: unknown; orderId: string | null }[] = [];
+  let after: string | null = null, pages = 0;
+  try {
+    do {
+      const d: any = await gql(shop, token, `query($after: String, $q: String) { shopifyPaymentsAccount { balanceTransactions(first: 100, after: $after, hideTransfers: true, query: $q) {
+        pageInfo { hasNextPage endCursor } nodes { type amount { amount } associatedOrder { id } } } } }`, { after, q: `processed_at:>=${since}` });
+      const conn = d.shopifyPaymentsAccount?.balanceTransactions;
+      if (!conn) break;
+      for (const n of conn.nodes) txns.push({ type: n.type, amount: n.amount?.amount, orderId: n.associatedOrder?.id ?? null });
+      after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+      pages++;
+    } while (after && pages < 40);
+  } catch (e) {
+    const msg = String(e instanceof Error ? e.message : e);
+    await db.from("curatist_shops").update({ payouts_access: false }).eq("shop", shop);
+    console.log("payouts not readable", shop, msg.slice(0, 120));
+    return 0;
+  }
+  const byOrder = collectiveChargesByOrder(txns);
+  const rows = Object.entries(byOrder).map(([order_id, charged]) => ({ shop, order_id, charged, updated_at: new Date().toISOString() }));
+  for (let i = 0; i < rows.length; i += 500) await db.from("curatist_payouts").upsert(rows.slice(i, i + 500), { onConflict: "shop,order_id" });
+  await db.from("curatist_shops").update({ payouts_access: true }).eq("shop", shop);
+  return rows.length;
+}
+async function payoutsFor(shop: string, orderIds: string[]): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  const ids = [...new Set(orderIds)];
+  for (let i = 0; i < ids.length; i += 300) {
+    const { data } = await db.from("curatist_payouts").select("order_id,charged").eq("shop", shop).in("order_id", ids.slice(i, i + 300));
+    for (const r of data ?? []) out[r.order_id] = Number(r.charged);
+  }
+  return out;
+}
+
+// ---------- margin watch + alerts ----------
+async function floors(shop: string): Promise<Record<string, number>> {
+  const { data: st } = await db.from("curatist_settings").select("min_margin").eq("shop", shop).maybeSingle();
+  const { data: ps } = await db.from("curatist_partners").select("name,min_margin").eq("shop", shop);
+  const base = st?.min_margin == null ? 20 : Number(st.min_margin);
+  const out: Record<string, number> = {};
+  for (const p of ps ?? []) out[p.name] = p.min_margin == null ? base : Number(p.min_margin);
+  return new Proxy(out, { get: (t, k: string) => (k in t ? t[k] : base) });
+}
+
+// Save the new catalog copy and raise alerts for changes since the last one.
+async function watchCatalog(shop: string, items: CatalogItem[]) {
+  const { data: prevRows } = await db.from("curatist_catalog").select("*").eq("shop", shop).limit(20000);
+  const prev: CatalogItem[] = (prevRows ?? []).map((r: any) => ({ variant_id: r.variant_id, product_id: r.product_id, partner: r.partner,
+    title: r.title, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost), status: r.status }));
+  if (prev.length) {
+    const events = catalogAlerts(prev, items, await floors(shop), new Date().toISOString().slice(0, 10)).filter((a) => !a.live);
+    await saveAlerts(shop, events);
+  }
+  const now = new Date().toISOString();
+  const seen = new Set(items.map((i) => i.variant_id));
+  for (let i = 0; i < items.length; i += 500) {
+    await db.from("curatist_catalog").upsert(items.slice(i, i + 500).map((it) => ({ shop, ...it, updated_at: now })), { onConflict: "shop,variant_id" });
+  }
+  const gone = prev.filter((p) => !seen.has(p.variant_id)).map((p) => p.variant_id);
+  for (let i = 0; i < gone.length; i += 200) await db.from("curatist_catalog").delete().eq("shop", shop).in("variant_id", gone.slice(i, i + 200));
+}
+
+// Insert new alerts once (by key). Alerts already dismissed or resolved stay that way.
+async function saveAlerts(shop: string, alerts: Alert[]) {
+  if (!alerts.length) return;
+  const rows = alerts.map((a) => ({ shop, key: a.key, kind: a.kind, live: a.live, partner: a.partner, title: a.title, detail: a.detail,
+    amount: a.amount, order_id: a.order_id ?? null, order_name: a.order_name ?? null, variant_id: a.variant_id ?? null }));
+  for (let i = 0; i < rows.length; i += 500) {
+    await db.from("curatist_alerts").upsert(rows.slice(i, i + 500), { onConflict: "shop,key", ignoreDuplicates: true });
+  }
+}
+
+// Recompute the alerts that clear themselves (late orders, chargebacks, items under your floor) and close the ones that are fixed.
+async function refreshAlerts(shop: string) {
+  const since = new Date(Date.now() - 60 * 864e5).toISOString();
+  const { data: lines } = await db.from("curatist_order_lines").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+  const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).maybeSingle();
+  const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).limit(20000);
+  const { data: ps } = await db.from("curatist_partners").select("name,status").eq("shop", shop);
+  const ended = new Set((ps ?? []).filter((p: any) => p.status === "ended").map((p: any) => p.name));
+  const items: CatalogItem[] = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
+  const ship: Record<string, number> = {};
+  const counts: Record<string, number> = {};
+  for (const l of lines ?? []) if (!l.cancelled_at && Number(l.partner_shipping) > 0) {
+    ship[l.partner] = (ship[l.partner] ?? 0) + Number(l.partner_shipping); counts[l.partner] = (counts[l.partner] ?? 0) + 1;
+  }
+  for (const k in ship) ship[k] = ship[k] / counts[k];
+  const paid = await payoutsFor(shop, (lines ?? []).map((l: any) => l.order_id));
+  const all = [
+    ...orderAlerts(lines ?? [], settings ?? {}, Date.now(), paid),
+    ...catalogAlerts(items, items, await floors(shop), "").filter((a) => a.live),
+    ...shipLossAlerts(items, ship),
+  ].filter((a) => !ended.has(a.partner));
+  await saveAlerts(shop, all);
+  // Live alerts that no longer apply are resolved; one that comes back later reopens.
+  const liveKeys = new Set(all.filter((a) => a.live).map((a) => a.key));
+  const { data: open } = await db.from("curatist_alerts").select("key,resolved_at").eq("shop", shop).eq("live", true);
+  const toResolve = (open ?? []).filter((r: any) => !r.resolved_at && !liveKeys.has(r.key)).map((r: any) => r.key);
+  const toReopen = (open ?? []).filter((r: any) => r.resolved_at && liveKeys.has(r.key)).map((r: any) => r.key);
+  for (let i = 0; i < toResolve.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: new Date().toISOString() }).eq("shop", shop).in("key", toResolve.slice(i, i + 200));
+  for (let i = 0; i < toReopen.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: null, dismissed_at: null }).eq("shop", shop).in("key", toReopen.slice(i, i + 200));
 }
 
 async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
@@ -504,19 +906,23 @@ async function sync(shop: string, token: string, days = 60) {
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
   } while (after && pages < 150);
+  let matched = 0;
+  try { matched = await matchPayouts(shop, token, days); } catch (e) { console.error("payouts", e); }
   let catalog = { brands: 0, added: 0 };
   try { catalog = await readCollectiveCatalog(shop, token, seen); } catch (e) { console.error("collective catalog", e); }
+  try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
-  return { orders, lines: saved, brands: catalog.brands, added: catalog.added };
+  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched };
 }
 
 async function currentPlan(shop: string, token: string, app: App) {
   if (app.private) return { plan: "pro", status: "ACTIVE", test: false };
+  // A store in the new plan list keeps its plan name; anything unknown counts as Free.
   try {
     const d: any = await gql(shop, token, `{ currentAppInstallation { activeSubscriptions { name status test } } }`);
     const s = d.currentAppInstallation.activeSubscriptions?.[0];
     const plan = s ? String(s.name).toLowerCase() : "free";
-    return { plan: PLAN_LIMITS[plan] ? plan : "free", status: s?.status ?? "ACTIVE", test: !!s?.test };
+    return { plan: planFor(plan).name, status: s?.status ?? "ACTIVE", test: !!s?.test };
   } catch { return { plan: "free", status: "ACTIVE", test: false }; }
 }
 
@@ -541,7 +947,7 @@ async function webhook(req: Request) {
   const raw = new Uint8Array(await req.arrayBuffer()) as Uint8Array<ArrayBuffer>;
   const given = req.headers.get("x-shopify-hmac-sha256") ?? "";
   let ok = false;
-  for (const a of APPS) if (safeEqual(b64(await hmac(raw, a.secret)), given)) ok = true;
+  for (const a of APPS) if (a.secret && safeEqual(b64(await hmac(raw, a.secret)), given)) ok = true;
   if (!ok) return new Response("unauthorized", { status: 401 });
   const topic = req.headers.get("x-shopify-topic") ?? "";
   const shop = req.headers.get("x-shopify-shop-domain") ?? "";
@@ -563,7 +969,10 @@ async function webhook(req: Request) {
     const tags: string = Array.isArray(body.tags) ? body.tags.join(", ") : (body.tags ?? "");
     if (tags.includes("Shopify Collective")) {
       const d: any = await gql(shop, tok, `query($id: ID!) { order(id: $id) { ${ORDER_FIELDS} } }`, { id: body.admin_graphql_api_id });
-      if (d.order) await saveOrder(shop, d.order, await partnerVendors(shop));
+      if (d.order) {
+        await saveOrder(shop, d.order, await partnerVendors(shop));
+        try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
+      }
     }
   }
   return new Response("ok");
@@ -581,10 +990,6 @@ Deno.serve(async (req) => {
 
   try {
     // ----- public partner page (no sign-in) -----
-    if (action === "egress") { // network check for Shopify's IP allowlist (shows this server's outbound IP, ASN and region)
-      const r = await fetch("https://ipinfo.io/json"); const j = await r.json();
-      return json({ ip: j.ip, org: j.org, country: j.country, region: j.region });
-    }
     if (action === "page" || action === "apply") {
       const { data: st } = await db.from("curatist_settings").select("*").eq("slug", String(body.slug ?? "")).maybeSingle();
       if (!st) return fail("This page isn't available.", 404);
@@ -601,12 +1006,29 @@ Deno.serve(async (req) => {
       const { count } = await db.from("curatist_applications").select("id", { count: "exact", head: true })
         .eq("shop", st.shop).eq("email", String(a.email).toLowerCase()).gte("created_at", new Date(Date.now() - 864e5).toISOString());
       if ((count ?? 0) >= 3) return fail("We already have your application. We'll be in touch soon.");
+      // One store can take 40 applications a day in total, so a script that changes the email each time can't flood it.
+      const { count: today } = await db.from("curatist_applications").select("id", { count: "exact", head: true })
+        .eq("shop", st.shop).gte("created_at", new Date(Date.now() - 864e5).toISOString());
+      if ((today ?? 0) >= 40) return fail("We have a lot of applications today. Please try again tomorrow.", 429);
       await db.from("curatist_applications").insert({
         shop: st.shop, brand: clip(a.brand, 120), website: clip(a.website), instagram: clip(a.instagram, 80),
         contact_name: clip(a.contact_name, 120), email: String(a.email).toLowerCase().slice(0, 200), category: clip(a.category, 120),
         ships_from: clip(a.ships_from, 120), message: clip(a.message, 2000), agreed_terms: !!a.agreed_terms,
       });
       return json({ ok: true });
+    }
+
+    // ----- daily refresh (pg_cron, server to server) -----
+    if (action === "cron") {
+      const given = req.headers.get("x-cron-secret") ?? "";
+      if (!CRON_SECRET || !safeEqual(given, CRON_SECRET)) return fail("unauthorized", 401);
+      const { data: shops } = await db.from("curatist_shops").select("*").is("uninstalled_at", null).not("access_token", "is", null);
+      const done: string[] = [];
+      for (const sh of shops ?? []) {
+        try { const t = await tokenFor(sh); if (t) { await sync(sh.shop, t, 30); done.push(sh.shop); } }
+        catch (e) { console.error("cron", sh.shop, e); }
+      }
+      return json({ ok: true, shops: done.length });
     }
 
     // ----- embedded admin (App Bridge token) -----
@@ -637,18 +1059,35 @@ Deno.serve(async (req) => {
       token = t.access_token;
       s = await loadShop(shop);
     }
-    const limitFor = (p: string) => PLAN_LIMITS[p] ?? 3;
+    // Plan for this store, saved by "hello". Features (margin watch, every alert kind, export) need Plus or Pro.
+    const plan = planFor(app.private ? "pro" : s?.plan);
+    const ordersLast30 = async () => {
+      const { data } = await db.from("curatist_order_lines").select("order_id").eq("shop", shop).is("cancelled_at", null)
+        .gte("created_at", new Date(Date.now() - 30 * 864e5).toISOString()).limit(20000);
+      return new Set((data ?? []).map((r: any) => r.order_id)).size;
+    };
 
     switch (action) {
       case "hello": {
-        const plan = await currentPlan(shop, token, app);
-        await db.from("curatist_shops").update({ plan: plan.plan, plan_status: plan.status }).eq("shop", shop);
+        const cur = await currentPlan(shop, token, app);
+        await db.from("curatist_shops").update({ plan: cur.plan, plan_status: cur.status }).eq("shop", shop);
+        const p = planFor(cur.plan);
         const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
         const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
-        const { count: openReturns } = await db.from("curatist_returns").select("id", { count: "exact", head: true }).eq("shop", shop).not("status", "in", "(refunded,closed)");
-        return json({ shop, name: s!.name, plan, private: app.private, limit: limitFor(plan.plan), settings, synced: s!.last_sync_at, has_orders: (lines ?? 0) > 0,
-          new_applications: newApps ?? 0, open_returns: openReturns ?? 0 });
+        let alertQ = db.from("curatist_alerts").select("id", { count: "exact", head: true }).eq("shop", shop).is("resolved_at", null).is("dismissed_at", null);
+        if (!p.features) alertQ = alertQ.eq("kind", "late");
+        const { count: openAlerts } = await alertQ;
+        // Refresh in the background when the last read is over 12 hours old, so alerts are current when you open the app.
+        const stale = (lines ?? 0) > 0 && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
+        if (stale) {
+          const job = sync(shop, token, 30).catch((e) => console.error("auto sync", e));
+          (globalThis as any).EdgeRuntime?.waitUntil?.(job);
+        }
+        return json({ shop, name: s!.name, plan: cur, private: app.private, features: p.features,
+          order_cap: Number.isFinite(p.orders) ? p.orders : null, orders_30d: await ordersLast30(),
+          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0,
+          new_applications: newApps ?? 0, open_alerts: openAlerts ?? 0 });
       }
       case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
 
@@ -667,6 +1106,55 @@ Deno.serve(async (req) => {
         return json({ orders: data ?? [] });
       }
 
+      case "alerts": {
+        let q = db.from("curatist_alerts").select("*").eq("shop", shop).is("resolved_at", null).is("dismissed_at", null)
+          .order("created_at", { ascending: false }).limit(300);
+        if (!plan.features) q = q.eq("kind", "late");
+        const { data } = await q;
+        const { count: lockedCount } = plan.features ? { count: 0 } : await db.from("curatist_alerts").select("id", { count: "exact", head: true })
+          .eq("shop", shop).is("resolved_at", null).is("dismissed_at", null).neq("kind", "late");
+        return json({ alerts: data ?? [], locked: lockedCount ?? 0 });
+      }
+      case "dismiss_alert": {
+        await db.from("curatist_alerts").update({ dismissed_at: new Date().toISOString() }).eq("shop", shop).eq("id", String(body.id));
+        return json({ ok: true });
+      }
+      case "partner_email": {
+        const name = String(body.partner ?? "");
+        const { data: partner } = await db.from("curatist_partners").select("*").eq("shop", shop).eq("name", name).maybeSingle();
+        let q = db.from("curatist_alerts").select("*").eq("shop", shop).eq("partner", name).is("resolved_at", null).is("dismissed_at", null);
+        if (body.id) q = q.eq("id", String(body.id));
+        const { data: al } = await q;
+        return json(partnerEmail(String(s!.name ?? ""), partner, (al ?? []) as Alert[]));
+      }
+      case "ledger": case "ledger_csv": {
+        const days = Math.min(Math.max(Number(body.days) || 30, 7), 365);
+        const since = new Date(Date.now() - days * 864e5).toISOString();
+        let q = db.from("curatist_order_lines").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+        if (body.partner) q = q.eq("partner", String(body.partner));
+        const { data: lines } = await q;
+        const { data: rets } = await db.from("curatist_returns").select("order_id,partner,label_cost,fee").eq("shop", shop);
+        const rows = ledger(lines ?? [], rets ?? [], await payoutsFor(shop, (lines ?? []).map((l: any) => l.order_id)));
+        if (action === "ledger_csv") {
+          if (!plan.features) return fail("Export is part of Plus and Pro.", 402);
+          return json({ filename: `collective-profit-${days}d.csv`, csv: ledgerCsv(rows) });
+        }
+        return json({ days, totals: ledgerTotals(rows), rows: rows.slice(0, 500), more: Math.max(0, rows.length - 500), payouts_access: s!.payouts_access ?? null });
+      }
+      case "margins": {
+        if (!plan.features) return json({ locked: true, items: [] });
+        const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).eq("status", "ACTIVE").limit(20000);
+        const fl = await floors(shop);
+        const items = (cat ?? []).map((r: any) => {
+          const price = Number(r.price), cost = r.cost == null ? null : Number(r.cost);
+          const m = price > 0 && cost ? Math.round(((price - cost) / price) * 1000) / 10 : null;
+          return { variant_id: r.variant_id, partner: r.partner, title: r.title, price, cost, margin_pct: m, floor: fl[r.partner], updated_at: r.updated_at };
+        }).sort((a: any, b: any) => (a.margin_pct ?? 999) - (b.margin_pct ?? 999));
+        const { data: watch } = await db.from("curatist_alerts").select("*").eq("shop", shop).in("kind", ["cost_up", "price_down", "removed", "ship_loss"])
+          .is("dismissed_at", null).is("resolved_at", null).order("created_at", { ascending: false }).limit(100);
+        return json({ items, changes: watch ?? [] });
+      }
+
       case "partners": {
         const { data } = await db.from("curatist_partners").select("*").eq("shop", shop).order("name");
         return json({ partners: data ?? [] });
@@ -678,6 +1166,7 @@ Deno.serve(async (req) => {
         const row = { shop, name, vendors: (p.vendors ?? []).map((v: string) => String(v).trim()).filter(Boolean).slice(0, 20),
           tier: ["standard", "valued", "custom"].includes(p.tier) ? p.tier : "standard",
           margin_pct: p.margin_pct === "" || p.margin_pct == null ? null : Number(p.margin_pct),
+          min_margin: p.min_margin === "" || p.min_margin == null ? null : Number(p.min_margin),
           contact_name: p.contact_name ?? null, contact_email: p.contact_email ?? null, return_address: p.return_address ?? null,
           ships_to: p.ships_to ?? null, status: ["active", "paused", "ended"].includes(p.status) ? p.status : "active",
           notes: p.notes ?? null, updated_at: new Date().toISOString() };
@@ -741,6 +1230,7 @@ Deno.serve(async (req) => {
         await db.from("curatist_settings").update({
           return_fee: num(x.return_fee, 5), return_window_days: num(x.return_window_days, 14),
           standard_margin: num(x.standard_margin, 30), valued_margin: num(x.valued_margin, 25), fast_ship_days: num(x.fast_ship_days, 3),
+          min_margin: num(x.min_margin, 20),
           page_title: x.page_title ?? null, page_intro: x.page_intro ?? null, free_ship_note: x.free_ship_note ?? null,
           requirements: Array.isArray(x.requirements) ? x.requirements.map(String).filter(Boolean).slice(0, 15) : [],
           updated_at: new Date().toISOString(),

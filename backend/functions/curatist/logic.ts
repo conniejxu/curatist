@@ -16,6 +16,8 @@ export type OrderLine = {
   partner_shipping: number;
   refunded: number;
   fulfillment_status: string;
+  dispute_status: string | null; // worst chargeback or inquiry status on the order (NEEDS_RESPONSE, UNDER_REVIEW, LOST, ...)
+  cost_recovered: number;        // partner price you get back for items returned or cancelled (Collective reverses that charge)
 };
 
 const money = (v: unknown) => {
@@ -101,9 +103,12 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     .map((f: any) => f.createdAt).sort()[0] ?? null;
 
   const refundedBy = new Map<string, number>();
+  const backQty = new Map<string, number>(); // units returned or cancelled: the partner refunds their price for these
   for (const r of order.refunds ?? []) for (const n of r.refundLineItems?.nodes ?? []) {
     const id = n.lineItem?.id;
-    if (id) refundedBy.set(id, (refundedBy.get(id) ?? 0) + money(n.subtotalSet?.shopMoney?.amount));
+    if (!id) continue;
+    refundedBy.set(id, (refundedBy.get(id) ?? 0) + money(n.subtotalSet?.shopMoney?.amount));
+    if (n.restockType === "RETURN" || n.restockType === "CANCEL") backQty.set(id, (backQty.get(id) ?? 0) + Number(n.quantity ?? 0));
   }
 
   const lines = new Map<string, OrderLine>();
@@ -114,7 +119,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
         order_id: order.id, order_name: order.name, partner: name, supplier_order: s?.supplierOrder ?? null,
         created_at: order.createdAt, fulfilled_at: null, cancelled_at: order.cancelledAt ?? null,
         units: 0, revenue: 0, list_price: 0, cost: 0, partner_shipping: s?.shipping ?? 0, refunded: 0,
-        fulfillment_status: order.displayFulfillmentStatus ?? "",
+        fulfillment_status: order.displayFulfillmentStatus ?? "", dispute_status: disputeStatus(order.disputes), cost_recovered: 0,
       });
     }
     return lines.get(name)!;
@@ -135,6 +140,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     l.revenue += money(li.originalTotalSet?.shopMoney?.amount) - disc;
     l.list_price += money(li.originalTotalSet?.shopMoney?.amount);
     l.cost += money(li.variant?.inventoryItem?.unitCost?.amount) * qty;
+    l.cost_recovered += money(li.variant?.inventoryItem?.unitCost?.amount) * Math.min(qty, backQty.get(li.id) ?? 0);
     l.refunded += refundedBy.get(li.id) ?? 0;
     const f = fulfilledAt.get(li.id);
     if (f) {
@@ -149,6 +155,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
     l.list_price = round(l.list_price);
     l.cost = round(l.cost);
     l.refunded = round(l.refunded);
+    l.cost_recovered = round(l.cost_recovered);
   }
   // A supplier listed on the order with no matching items still gets a line, so shipping and timing count.
   for (const s of sups) lineFor(s.name);
@@ -196,12 +203,13 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
     const R = returns.filter((r) => r.partner === name);
     const live = L.filter((l) => !l.cancelled_at);
     const sum = (arr: any[], k: string) => arr.reduce((a, x) => a + Number(x[k] ?? 0), 0);
-    const revenue = sum(live, "revenue"), cost = sum(live, "cost"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
+    const revenue = sum(live, "revenue"), cost = sum(live, "cost") - sum(live, "cost_recovered"), ship = sum(live, "partner_shipping"), refunded = sum(live, "refunded");
     const returnCosts = R.reduce((a, r) => a + Number(r.label_cost ?? 0) - Number(r.fee ?? 0), 0);
     const profit = revenue - refunded - cost - ship - returnCosts;
     // Agreed margins are set on full retail price, so compare before your discounts (older rows fall back to revenue).
     const list = live.reduce((a, l: any) => a + Number(l.list_price ?? l.revenue ?? 0), 0);
-    const margin = list > 0 ? ((list - cost) / list) * 100 : null;
+    const grossCost = sum(live, "cost");
+    const margin = list > 0 ? ((list - grossCost) / list) * 100 : null;
     // Agreed margin: one you typed for this partner, else the margin set in Collective (from its product prices and costs), else your tier default.
     const agreed = p.margin_pct != null ? Number(p.margin_pct)
       : p.collective_margin != null ? Number(p.collective_margin)
@@ -273,4 +281,277 @@ export function supplierForProduct(tags: string[], vendor: string | null, known:
 export function nicerName(a: string, b: string): string {
   const plain = (x: string) => x === x.toUpperCase() || x === x.toLowerCase();
   return plain(a) && !plain(b) ? b : a;
+}
+
+// ===== Profit, margin watch, and alerts (Dec 12, 2026 rework) =====
+
+// Disputes: the order may carry several. Show the one that matters most.
+const DISPUTE_RANK = ["LOST", "ACCEPTED", "NEEDS_RESPONSE", "UNDER_REVIEW", "CHARGE_REFUNDED", "WON"];
+export function disputeStatus(disputes: any): string | null {
+  const list: string[] = (Array.isArray(disputes) ? disputes : []).map((d: any) => String(d?.status ?? "").toUpperCase()).filter(Boolean);
+  if (!list.length) return null;
+  return [...list].sort((a, b) => (DISPUTE_RANK.indexOf(a) + 99) % 99 - (DISPUTE_RANK.indexOf(b) + 99) % 99)[0];
+}
+export const disputeLost = (s: string | null | undefined) => s === "LOST" || s === "ACCEPTED";
+export const disputeOpen = (s: string | null | undefined) => s === "NEEDS_RESPONSE" || s === "UNDER_REVIEW";
+
+export type LedgerRow = {
+  order_id: string; order_name: string; partner: string; supplier_order: string | null; created_at: string;
+  status: string;            // shipped | waiting | cancelled
+  sales: number;             // customer paid for this partner's items, after discounts
+  refunded: number;
+  supplier_charge: number;   // what Collective took from your balance for this partner: matched from payouts when we can, else estimated
+  matched: boolean;          // true when supplier_charge comes from your Shopify Payments balance, not an estimate
+  cost: number; partner_shipping: number;
+  return_costs: number;      // label costs less return fees you kept (from returns logged before Dec 2026)
+  dispute: string | null;
+  dispute_loss: number;      // sales lost to a chargeback you lost or accepted
+  profit: number;
+  margin_pct: number | null; // profit as a share of sales
+};
+
+// One row per order and partner: what that order made you after everything Collective and the partner cost you.
+// payouts (optional): order id -> net amount Collective took from your balance for the whole order (debits less reversals).
+export function ledger(lines: any[], returns: any[] = [], payouts: Record<string, number> = {}): LedgerRow[] {
+  // An order's charge is shared across its partners in proportion to each one's estimated charge.
+  const estByOrder = new Map<string, number>();
+  for (const l of lines) if (!l.cancelled_at) {
+    estByOrder.set(l.order_id, (estByOrder.get(l.order_id) ?? 0) + Math.max(0, Number(l.cost ?? 0) + Number(l.partner_shipping ?? 0) - Number(l.cost_recovered ?? 0)));
+  }
+  const retCost = new Map<string, number>();
+  for (const r of returns) {
+    if (!r.order_id || !r.partner) continue;
+    const k = r.order_id + "|" + r.partner;
+    retCost.set(k, (retCost.get(k) ?? 0) + Number(r.label_cost ?? 0) - Number(r.fee ?? 0));
+  }
+  return lines.map((l) => {
+    const cancelled = !!l.cancelled_at;
+    const sales = cancelled ? 0 : Number(l.revenue ?? 0);
+    const refunded = cancelled ? 0 : Number(l.refunded ?? 0);
+    const cost = cancelled ? 0 : Number(l.cost ?? 0);
+    const ship = cancelled ? 0 : Number(l.partner_shipping ?? 0);
+    const recovered = cancelled ? 0 : Math.min(cost, Number(l.cost_recovered ?? 0));
+    const est = Math.max(0, cost + ship - recovered);
+    const paid = payouts[l.order_id];
+    const matched = paid != null;
+    const total = estByOrder.get(l.order_id) ?? 0;
+    const share = !matched ? 0 : total > 0 ? est / total : 1 / lines.filter((x) => x.order_id === l.order_id).length;
+    const charge = matched ? paid * share : est;
+    const rc = retCost.get(l.order_id + "|" + l.partner) ?? 0;
+    // A lost chargeback takes back what the customer paid; refunds already counted are not taken twice.
+    const disputeLoss = disputeLost(l.dispute_status) ? Math.max(0, sales - refunded) : 0;
+    const profit = sales - refunded - charge - rc - disputeLoss;
+    return {
+      order_id: l.order_id, order_name: l.order_name, partner: l.partner, supplier_order: l.supplier_order ?? null,
+      created_at: l.created_at, status: cancelled ? "cancelled" : l.fulfilled_at ? "shipped" : "waiting",
+      sales: round(sales), refunded: round(refunded), supplier_charge: round(charge), matched, cost: round(cost), partner_shipping: round(ship),
+      return_costs: round(rc), dispute: l.dispute_status ?? null, dispute_loss: round(disputeLoss), profit: round(profit),
+      margin_pct: sales > 0 ? round((profit / sales) * 100) : null,
+    };
+  }).sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+}
+
+export function ledgerTotals(rows: LedgerRow[]) {
+  const t = { orders: 0, sales: 0, refunded: 0, supplier_charge: 0, return_costs: 0, dispute_loss: 0, profit: 0, losing_orders: 0, matched_orders: 0 };
+  const matched = new Set<string>();
+  const ids = new Set<string>();
+  for (const r of rows) {
+    if (r.status !== "cancelled") ids.add(r.order_id);
+    t.sales += r.sales; t.refunded += r.refunded; t.supplier_charge += r.supplier_charge;
+    t.return_costs += r.return_costs; t.dispute_loss += r.dispute_loss; t.profit += r.profit;
+    if (r.status !== "cancelled" && r.profit < 0) t.losing_orders++;
+    if (r.matched && r.status !== "cancelled") matched.add(r.order_id);
+  }
+  t.orders = ids.size;
+  t.matched_orders = matched.size;
+  for (const k of ["sales", "refunded", "supplier_charge", "return_costs", "dispute_loss", "profit"] as const) t[k] = round(t[k]);
+  return { ...t, margin_pct: t.sales > 0 ? round((t.profit / t.sales) * 100) : null };
+}
+
+const csvCell = (v: unknown) => {
+  const s = v == null ? "" : String(v);
+  // Quote anything with commas, quotes, or line breaks, and stop spreadsheet formulas from running.
+  const safe = /^[=+\-@]/.test(s) && isNaN(Number(s)) ? "'" + s : s;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+export function ledgerCsv(rows: LedgerRow[]): string {
+  const head = ["Order", "Date", "Partner", "Partner order", "Status", "Sales", "Refunded", "Partner price", "Partner shipping",
+    "Supplier charge", "Charge source", "Return costs", "Chargeback", "Chargeback loss", "Profit", "Margin %"];
+  const body = rows.map((r) => [r.order_name, r.created_at.slice(0, 10), r.partner, r.supplier_order, r.status, r.sales, r.refunded,
+    r.cost, r.partner_shipping, r.supplier_charge, r.matched ? "Shopify Payments" : "Estimated", r.return_costs, r.dispute ?? "", r.dispute_loss, r.profit, r.margin_pct ?? ""]);
+  return [head, ...body].map((row) => row.map(csvCell).join(",")).join("\n");
+}
+
+// ----- Margin watch -----
+export type CatalogItem = {
+  variant_id: string; product_id: string; partner: string; title: string;
+  price: number; cost: number | null; status: string; // ACTIVE | DRAFT | ARCHIVED | GONE
+};
+export type Alert = {
+  key: string;               // stable id, so the same problem isn't raised twice
+  kind: string;              // late | dispute | losing_order | refunds | cost_up | price_down | below_floor | ship_loss | removed
+  live: boolean;             // true: clears itself once the problem is gone. false: stays until you dismiss it.
+  partner: string;
+  title: string;
+  detail: string;
+  amount: number | null;     // dollars at stake, when there is a number
+  order_id?: string | null;
+  order_name?: string | null;
+  variant_id?: string | null;
+};
+
+const marginOf = (price: number, cost: number | null) => (price > 0 && cost != null && cost > 0 ? ((price - cost) / price) * 100 : null);
+const $ = (n: number) => "$" + (Math.round(n * 100) / 100).toFixed(2).replace(/\.00$/, "");
+
+// Compare the catalog Collective keeps in your store with the last copy we saw.
+// floors: partner name -> lowest margin % you accept for that partner.
+export function catalogAlerts(prev: CatalogItem[], next: CatalogItem[], floors: Record<string, number>, today: string): Alert[] {
+  const out: Alert[] = [];
+  const before = new Map(prev.map((p) => [p.variant_id, p]));
+  const now = new Map(next.map((n) => [n.variant_id, n]));
+  for (const n of next) {
+    const p = before.get(n.variant_id);
+    if (!p || n.status !== "ACTIVE") continue;
+    if (p.cost != null && n.cost != null && n.cost > p.cost + 0.004) {
+      const m = marginOf(n.price, n.cost);
+      out.push({ key: `cost_up:${n.variant_id}:${n.cost}`, kind: "cost_up", live: false, partner: n.partner,
+        title: `${n.partner} raised the price you pay`,
+        detail: `${n.title}: ${$(p.cost)} to ${$(n.cost)}${m != null ? `, your margin is now ${Math.round(m)}%` : ""}.`,
+        amount: round(n.cost - p.cost), variant_id: n.variant_id });
+    }
+    if (n.price < p.price - 0.004) {
+      const m = marginOf(n.price, n.cost);
+      out.push({ key: `price_down:${n.variant_id}:${n.price}`, kind: "price_down", live: false, partner: n.partner,
+        title: `${n.title} now sells for less`,
+        detail: `Your price went from ${$(p.price)} to ${$(n.price)}${m != null ? `, your margin is now ${Math.round(m)}%` : ""}. Collective can change it when ${n.partner} updates their price list.`,
+        amount: round(p.price - n.price), variant_id: n.variant_id });
+    }
+  }
+  // Products that were for sale last time and are now gone or no longer active: the partner may have ended the connection.
+  const goneBy = new Map<string, CatalogItem[]>();
+  for (const p of prev) {
+    if (p.status !== "ACTIVE") continue;
+    const n = now.get(p.variant_id);
+    if (!n || n.status !== "ACTIVE") goneBy.set(p.partner, [...(goneBy.get(p.partner) ?? []), p]);
+  }
+  for (const [partner, items] of goneBy) {
+    const stillActive = next.some((n) => n.partner === partner && n.status === "ACTIVE");
+    const products = new Set(items.map((i) => i.product_id)).size;
+    out.push({ key: `removed:${partner}:${today}`, kind: "removed", live: false, partner,
+      title: stillActive ? `${products} ${partner} product${products === 1 ? " was" : "s were"} taken off sale` : `Every ${partner} product is off sale`,
+      detail: stillActive ? "Removed, archived, or set to draft since the last check." :
+        `${partner} may have ended your Collective connection or paused their price list. Check with them before customers notice.`,
+      amount: null });
+  }
+  // Below your floor right now (clears once fixed).
+  for (const n of next) {
+    if (n.status !== "ACTIVE") continue;
+    const m = marginOf(n.price, n.cost), floor = floors[n.partner];
+    if (m != null && floor != null && m < floor - 0.5) {
+      out.push({ key: `below_floor:${n.variant_id}`, kind: "below_floor", live: true, partner: n.partner,
+        title: `${n.title} is under your ${Math.round(floor)}% margin`,
+        detail: `Sells for ${$(n.price)}, you pay ${$(n.cost!)} (${Math.round(m)}%).`, amount: null, variant_id: n.variant_id });
+    }
+  }
+  return out;
+}
+
+// Items that lose money when they are the only thing in the cart: what you keep is less than the partner's usual shipping charge.
+// avgShip: partner -> average partner shipping charged per order.
+export function shipLossAlerts(items: CatalogItem[], avgShip: Record<string, number>): Alert[] {
+  const out: Alert[] = [];
+  for (const n of items) {
+    const ship = avgShip[n.partner];
+    if (n.status !== "ACTIVE" || n.cost == null || !ship) continue;
+    const keep = n.price - n.cost;
+    if (keep < ship) {
+      out.push({ key: `ship_loss:${n.variant_id}`, kind: "ship_loss", live: true, partner: n.partner,
+        title: `${n.title} loses money on its own`,
+        detail: `You keep ${$(keep)}, but ${n.partner} usually charges ${$(ship)} to ship. Bundle it, raise the price, or set a free shipping minimum.`,
+        amount: round(ship - keep), variant_id: n.variant_id });
+    }
+  }
+  return out;
+}
+
+// ----- Order alerts -----
+export function orderAlerts(lines: any[], settings: any, now: number, payouts: Record<string, number> = {}): Alert[] {
+  const late = Number(settings.fast_ship_days ?? 3);
+  const out: Alert[] = [];
+  const rows = ledger(lines, [], payouts);
+  for (const l of lines) {
+    if (l.cancelled_at) continue;
+    const age = (now - Date.parse(l.created_at)) / 864e5;
+    if (!l.fulfilled_at && age > late && age < 45) {
+      out.push({ key: `late:${l.order_id}:${l.partner}`, kind: "late", live: true, partner: l.partner,
+        title: `${l.order_name} hasn't shipped`, detail: `Placed ${Math.floor(age)} days ago. ${l.partner} order ${l.supplier_order ?? "number not set"}.`,
+        amount: Number(l.revenue ?? 0), order_id: l.order_id, order_name: l.order_name });
+    }
+    if (disputeOpen(l.dispute_status)) {
+      out.push({ key: `dispute:${l.order_id}`, kind: "dispute", live: true, partner: l.partner,
+        title: `Chargeback on ${l.order_name}`,
+        detail: `${l.dispute_status === "NEEDS_RESPONSE" ? "Needs your response" : "Under review"}. Ask ${l.partner} for tracking and delivery proof.`,
+        amount: Number(l.revenue ?? 0), order_id: l.order_id, order_name: l.order_name });
+    }
+  }
+  for (const r of rows) {
+    if (r.status === "cancelled" || r.profit >= 0 || (now - Date.parse(r.created_at)) / 864e5 > 30) continue;
+    out.push({ key: `losing:${r.order_id}:${r.partner}`, kind: "losing_order", live: false, partner: r.partner,
+      title: `${r.order_name} lost ${$(-r.profit)}`,
+      detail: `Sales ${$(r.sales)}, paid to ${r.partner} ${$(r.supplier_charge)}${r.matched ? "" : " (estimated)"}${r.refunded ? `, refunded ${$(r.refunded)}` : ""}${r.dispute_loss ? `, chargeback ${$(r.dispute_loss)}` : ""}.`,
+      amount: -r.profit, order_id: r.order_id, order_name: r.order_name });
+  }
+  // Refund rate over the last 60 days, once a partner has enough orders to mean something.
+  const by = new Map<string, any[]>();
+  for (const l of lines) if (!l.cancelled_at && (now - Date.parse(l.created_at)) / 864e5 <= 60) by.set(l.partner, [...(by.get(l.partner) ?? []), l]);
+  for (const [partner, L] of by) {
+    const refunded = L.filter((l) => Number(l.refunded) > 0).length;
+    if (L.length >= 5 && refunded / L.length >= 0.15) {
+      out.push({ key: `refunds:${partner}`, kind: "refunds", live: true, partner,
+        title: `${partner} refunds are high`, detail: `${refunded} of their last ${L.length} orders had a refund.`,
+        amount: round(L.reduce((a, l) => a + Number(l.refunded ?? 0), 0)) });
+    }
+  }
+  return out;
+}
+
+// ----- Plans -----
+// Plans count Collective orders in the last 30 days. Older plan names from before Dec 2026 still work.
+export const PLANS: Record<string, { orders: number; features: boolean }> = {
+  free: { orders: 25, features: false },
+  plus: { orders: 300, features: true },
+  pro: { orders: Infinity, features: true },
+  starter: { orders: 300, features: true },
+  growth: { orders: 300, features: true },
+};
+export function planFor(name: string | null | undefined) {
+  const k = String(name ?? "free").toLowerCase();
+  return PLANS[k] ? { name: k, ...PLANS[k] } : { name: "free", ...PLANS.free };
+}
+
+// Email to a partner about orders that need them, written so it's ready to send.
+export function partnerEmail(store: string, partner: any, alerts: Alert[]) {
+  const first = String(partner?.contact_name ?? "").trim().split(/\s+/)[0];
+  const late = alerts.filter((a) => a.kind === "late");
+  const disputes = alerts.filter((a) => a.kind === "dispute");
+  const priced = alerts.filter((a) => a.kind === "cost_up" || a.kind === "below_floor");
+  const parts: string[] = [];
+  if (late.length) parts.push(`These orders haven't shipped yet:\n${late.map((a) => `- ${a.order_name}: ${a.detail}`).join("\n")}\nCould you share tracking or a ship date?`);
+  if (disputes.length) parts.push(`A customer opened a chargeback on ${disputes.map((a) => a.order_name).join(", ")}. Could you send the tracking number and delivery confirmation so we can respond?`);
+  if (priced.length) parts.push(`We noticed price changes that leave us below our agreed margin:\n${priced.map((a) => `- ${a.detail}`).join("\n")}\nCould we look at these together?`);
+  const subject = late.length ? `Orders waiting to ship from ${store}` : disputes.length ? `Chargeback help for ${store}` : `A quick question from ${store}`;
+  const body = `Hi${first ? " " + first : ""},\n\n${parts.join("\n\n") || "We wanted to check in about our Collective orders."}\n\nThank you!\n${store}`;
+  return { to: partner?.contact_email ?? "", subject, body };
+}
+
+// Shopify Payments balance rows -> net Collective charge per order (debits are negative amounts, reversals positive).
+export function collectiveChargesByOrder(txns: { type: string; amount: unknown; orderId: string | null }[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const t of txns) {
+    if (!t.orderId) continue;
+    const type = String(t.type).toUpperCase();
+    if (!/^SHOPIFY_(COLLECTIVE|SOURCE)_DEBIT(_REVERSAL)?$/.test(type)) continue;
+    out[t.orderId] = round((out[t.orderId] ?? 0) - money(t.amount));
+  }
+  return out;
 }
