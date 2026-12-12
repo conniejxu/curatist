@@ -40,6 +40,22 @@ Scorecard grade: on-time shipping 50%, cancellations 20%, refunds 15%, orders st
 4. **Shopify App Pricing:** plans `free` $0 (3 partners), `starter` $29 (15), `growth` $79 (50), `pro` $149 (unlimited); brand plan later. The server reads the active plan name to set the partner limit.
 5. Install on Elise Galleria (main retailer test) and Fur Elise, press "Get my scorecards", and compare a few orders by hand.
 
+## Which secret is which (Supabase function secrets)
+
+Each app is a client ID plus its client secret, stored under matching names. Copy both from the same app's Dev Dashboard Settings page.
+
+| App | Client ID | ID secret name | Secret name |
+|---|---|---|---|
+| The Collectivist (public, app 456436285441) | de34af74cc38a0e35db1fd0a5a67a81a | CURATIST_CLIENT_ID | CURATIST_CLIENT_SECRET |
+| Collectivist: Fur Elise (app 456438153217) | 1f600d1083f3f6d38c3a44ca9e28f909 | CURATIST_PRIVATE_CLIENT_ID | CURATIST_PRIVATE_CLIENT_SECRET |
+| Collectivist: Elise Galleria (app 456438513665) | 0f52efc7d28682c0d510b768a37b6ca7 | CURATIST_PRIVATE_CLIENT_ID_2 | CURATIST_PRIVATE_CLIENT_SECRET_2 |
+
+Note the order: the plain private pair is Fur Elise and `_2` is Elise Galleria.
+
+To check before pasting: the Secrets page shows a SHA-256 digest per secret. The digest of each client ID above is: public `4e9b3e3c4d9c…`, Fur Elise `c52d3eec1620…`, Elise Galleria `a8861232c163…`. No two secrets should share a digest.
+
+Guard (Dec 12, 2026): the server logs `CONFIG:` lines at boot for a missing half of a pair, two slots with the same secret, or a client ID pasted as a secret. If an app's sign-in check only passes with a secret from another slot, it logs `CONFIG MISMATCH:` naming both slots and what to move, and keeps the app working (same for token refresh). Search the function logs for `CONFIG` after any secret change.
+
 ## Dec 12, 2026: profit and partner alerts
 
 The app now leads with money and problems, not grades.
