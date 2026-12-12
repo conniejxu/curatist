@@ -15,11 +15,30 @@ import { brandKey, catalogAlerts, collectiveChargesByOrder, collectiveMargin, le
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
-type App = { id: string; secret: string; private: boolean };
-const APPS: App[] = [{ id: CLIENT_ID, secret: SECRET, private: false }];
+// Each app is an ID + secret pair stored under matching names (see README "Which secret is which").
+type App = { id: string; secret: string; private: boolean; idVar: string; secretVar: string };
+const APPS: App[] = [{ id: CLIENT_ID, secret: SECRET, private: false, idVar: "CURATIST_CLIENT_ID", secretVar: "CURATIST_CLIENT_SECRET" }];
 for (const sfx of ["", "_2", "_3"]) {
-  const id = Deno.env.get(`CURATIST_PRIVATE_CLIENT_ID${sfx}`), secret = Deno.env.get(`CURATIST_PRIVATE_CLIENT_SECRET${sfx}`);
-  if (id && secret) APPS.push({ id, secret, private: true });
+  const idVar = `CURATIST_PRIVATE_CLIENT_ID${sfx}`, secretVar = `CURATIST_PRIVATE_CLIENT_SECRET${sfx}`;
+  const id = Deno.env.get(idVar), secret = Deno.env.get(secretVar);
+  if (id && secret) APPS.push({ id, secret, private: true, idVar, secretVar });
+  else if (id || secret) console.error(`CONFIG: ${id ? secretVar : idVar} is missing, so ${id ? idVar : secretVar} is ignored.`);
+}
+// Guard against pasted values landing in the wrong slot (it has happened three times).
+for (const [i, a] of APPS.entries()) for (const b of APPS.slice(i + 1)) {
+  if (a.secret && a.secret === b.secret) console.error(`CONFIG: ${a.secretVar} and ${b.secretVar} hold the same value. Each app needs its own secret.`);
+  if (a.id === b.id) console.error(`CONFIG: ${a.idVar} and ${b.idVar} hold the same client ID.`);
+}
+for (const a of APPS) for (const b of APPS) if (a.secret && a.secret === b.id) console.error(`CONFIG: ${a.secretVar} holds a client ID (the value of ${b.idVar}), not a secret.`);
+// When an ID and secret turn out to be mismatched, the right pairing found at runtime, so the app keeps working while the log says what to fix.
+const repaired = new Map<string, App>();
+const appFor = (id: string) => repaired.get(id) ?? APPS.find((a) => a.id === id);
+function mismatch(app: App, holder: App) {
+  console.error(`CONFIG MISMATCH: ${app.idVar} is app ${app.id}, but its secret is stored in ${holder.secretVar}, not ${app.secretVar}. ` +
+    `Fix: paste that app's secret into ${app.secretVar} (and the other app's secret into ${holder.secretVar}). Working around it until then.`);
+  const fixed = { ...app, secret: holder.secret };
+  repaired.set(app.id, fixed);
+  return fixed;
 }
 const API = "2026-10";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
@@ -57,10 +76,15 @@ async function verifySessionToken(token: string): Promise<{ shop: string; app: A
   const [h, p, s] = token.split(".");
   if (!h || !p || !s) throw new Error("Bad session token");
   const claims = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/")));
-  const app = APPS.find((a) => a.id === claims.aud);
-  if (!app || !app.secret) throw new Error("Wrong app");
-  const expect = b64url(await hmac(`${h}.${p}`, app.secret));
-  if (!safeEqual(expect, s)) throw new Error("Bad session token");
+  let app = appFor(claims.aud);
+  if (!app) throw new Error("Wrong app");
+  const signedWith = async (secret: string) => !!secret && safeEqual(b64url(await hmac(`${h}.${p}`, secret)), s);
+  if (!(await signedWith(app.secret))) {
+    let holder: App | undefined;
+    for (const x of APPS) if (x.secret !== app.secret && await signedWith(x.secret)) { holder = x; break; }
+    if (!holder) throw new Error("Bad session token");
+    app = mismatch(app, holder);
+  }
   const now = Math.floor(Date.now() / 1000);
   if (claims.exp < now - 5 || claims.nbf > now + 5) throw new Error("Session expired, reload the page");
   const shop = new URL(claims.dest).hostname;
@@ -98,14 +122,22 @@ const tokenColumns = (t: Tokens, appId: string) => ({
 async function tokenFor(s: any): Promise<string | null> {
   if (!s?.access_token || !s.refresh_token) return null;
   if (s.token_expires_at && new Date(s.token_expires_at).getTime() > Date.now() + 120_000) return s.access_token;
-  const app = APPS.find((a) => a.id === s.app_client_id);
+  let app = appFor(s.app_client_id);
   if (!app) return null;
-  const r = await fetch(`https://${s.shop}/admin/oauth/access_token`, {
+  const refresh = (secret: string) => fetch(`https://${s.shop}/admin/oauth/access_token`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ client_id: app.id, client_secret: app.secret, grant_type: "refresh_token", refresh_token: s.refresh_token }),
+    body: JSON.stringify({ client_id: app!.id, client_secret: secret, grant_type: "refresh_token", refresh_token: s.refresh_token }),
   });
-  if (!r.ok) { console.error("refresh failed", s.shop, r.status); return null; }
+  let r = await refresh(app.secret);
+  if (!r.ok && app.private && (r.status === 400 || r.status === 401) && !repaired.has(app.id)) {
+    // Maybe this app's secret sits in another slot: try the other private secrets once.
+    for (const x of APPS) if (x.private && x.secret !== app.secret) {
+      const r2 = await refresh(x.secret);
+      if (r2.ok) { app = mismatch(app, x); r = r2; break; }
+    }
+  }
+  if (!r.ok) { console.error("refresh failed", s.shop, r.status, (await r.text()).slice(0, 200)); return null; }
   const t = await r.json() as Tokens;
   await db.from("curatist_shops").update(tokenColumns(t, app.id)).eq("shop", s.shop);
   return t.access_token;

@@ -87,7 +87,11 @@ assert.equal(k("removed").length, 2, "one per partner");
 assert.match(k("removed").find((a) => a.partner === "Moko")!.title, /^1 Moko product was taken off sale/);
 assert.match(k("removed").find((a) => a.partner === "Pruff")!.title, /^Every Pruff product is off sale/);
 assert.equal(k("below_floor").length, 0, "23% and 22% are above 20%");
-assert.equal(catalogAlerts(prev, next, { Moko: 25, Pruff: 25 }, "x").filter((a) => a.kind === "below_floor").length, 2);
+const bf = catalogAlerts(prev, next, { Moko: 25, Pruff: 25 }, "x").filter((a) => a.kind === "below_floor");
+assert.equal(bf.length, 1, "grouped per partner");
+assert.equal(bf[0].title, "2 Moko products are under your 25% margin");
+assert.equal(bf[0].key, "below_floor:Moko:2");
+assert.match(bf[0].detail, /^Lowest: Item 2 \(22%\) and Item 1 \(23%\)\./);
 // Same price twice: no alerts. Cost unknown: no margin claims.
 assert.equal(catalogAlerts(prev, prev, { Moko: 20, Pruff: 20 }, "x").length, 0);
 assert.equal(catalogAlerts([item("9", { cost: null })], [item("9", { cost: null, price: 30 })], {}, "x").filter((a) => a.kind === "below_floor").length, 0);
@@ -96,6 +100,10 @@ assert.equal(catalogAlerts([item("9", { cost: null })], [item("9", { cost: null,
 const sl = shipLossAlerts([item("a", { price: 14, cost: 10 }), item("b"), item("c", { price: 14, cost: null })], { Moko: 6 });
 assert.equal(sl.length, 1);
 assert.equal(sl[0].amount, 2);
+const sl2 = shipLossAlerts(["a", "b", "c", "d"].map((v) => item(v, { price: 14, cost: 10 })), { Moko: 6 });
+assert.equal(sl2.length, 1);
+assert.equal(sl2[0].title, "4 Moko products lose money on their own");
+assert.match(sl2[0].detail, /more than you keep on Item a, Item b, Item c, and 1 more\./);
 
 // Plans.
 assert.equal(planFor("free").orders, 25);
