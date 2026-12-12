@@ -10,7 +10,8 @@
 //   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { brandKey, collectiveMargin, nicerName, parseOrder, scorecards, supplierForProduct, type OrderLine } from "./logic.ts";
+import { brandKey, catalogAlerts, collectiveChargesByOrder, collectiveMargin, ledger, ledgerCsv, ledgerTotals, nicerName, orderAlerts, parseOrder, partnerEmail, planFor,
+  scorecards, shipLossAlerts, supplierForProduct, type Alert, type CatalogItem, type OrderLine } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -23,7 +24,9 @@ for (const sfx of ["", "_2", "_3"]) {
 const API = "2026-10";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 
-const PLAN_LIMITS: Record<string, number> = { free: 3, starter: 15, growth: 50, pro: 100000 };
+// Plans (Dec 12, 2026): Free up to 25 Collective orders a month, Plus $19 up to 300, Pro $49 unlimited. See planFor in logic.ts.
+// Daily refresh: pg_cron posts {action: "cron"} with header x-cron-secret = CURATIST_CRON_SECRET.
+const CRON_SECRET = Deno.env.get("CURATIST_CRON_SECRET") ?? "";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -55,7 +58,7 @@ async function verifySessionToken(token: string): Promise<{ shop: string; app: A
   if (!h || !p || !s) throw new Error("Bad session token");
   const claims = JSON.parse(atob(p.replace(/-/g, "+").replace(/_/g, "/")));
   const app = APPS.find((a) => a.id === claims.aud);
-  if (!app) throw new Error("Wrong app");
+  if (!app || !app.secret) throw new Error("Wrong app");
   const expect = b64url(await hmac(`${h}.${p}`, app.secret));
   if (!safeEqual(expect, s)) throw new Error("Bad session token");
   const now = Math.floor(Date.now() / 1000);
@@ -121,6 +124,7 @@ async function gql(shop: string, token: string, query: string, variables: Record
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
+  disputes { status }
   customAttributes { key value }
   lineItems(first: 50) { nodes {
     id vendor quantity
@@ -133,7 +137,7 @@ const ORDER_FIELDS = `
     lineItems(first: 50) { nodes { lineItem { id } } }
   } }
   fulfillments(first: 5) { createdAt status fulfillmentLineItems(first: 50) { nodes { lineItem { id } } } }
-  refunds(first: 5) { refundLineItems(first: 50) { nodes { lineItem { id } subtotalSet { shopMoney { amount } } } } }
+  refunds(first: 5) { refundLineItems(first: 50) { nodes { lineItem { id } quantity restockType subtotalSet { shopMoney { amount } } } } }
 `;
 
 async function loadShop(shop: string) {
@@ -161,11 +165,12 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
   const self = String((await loadShop(shop))?.name ?? "");
   const bySupplier = new Map<string, { price: unknown; cost: unknown }[]>();
   const names = new Map<string, string>();
+  const items: CatalogItem[] = [];
   let after: string | null = null, pages = 0;
   do {
     const d: any = await gql(shop, token, `query($after: String) { products(first: 50, after: $after, query: "tag:'Shopify Collective'") {
       pageInfo { hasNextPage endCursor }
-      nodes { vendor tags variants(first: 10) { nodes { price inventoryItem { unitCost { amount } } } } } } }`, { after });
+      nodes { id title status vendor tags variants(first: 10) { nodes { id title price inventoryItem { unitCost { amount } } } } } } }`, { after });
     for (const pr of d.products.nodes) {
       const tags: string[] = (pr.tags ?? []).filter((t: string) => t.toLowerCase() !== "shopify collective");
       const supplier = supplierForProduct(tags, pr.vendor, known);
@@ -179,7 +184,13 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
         names.set(brandKey(supplier), name);
       }
       const list = bySupplier.get(name) ?? [];
-      for (const x of pr.variants.nodes) list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+      for (const x of pr.variants.nodes) {
+        list.push({ price: x.price, cost: x.inventoryItem?.unitCost?.amount });
+        const cost = x.inventoryItem?.unitCost?.amount;
+        items.push({ variant_id: x.id, product_id: pr.id, partner: name, status: String(pr.status ?? "ACTIVE"),
+          title: x.title && x.title !== "Default Title" ? `${pr.title} (${x.title})` : pr.title,
+          price: Number(x.price ?? 0), cost: cost == null || cost === "" ? null : Number(cost) });
+      }
       bySupplier.set(name, list);
     }
     after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
@@ -191,7 +202,118 @@ async function readCollectiveCatalog(shop: string, token: string, seen: Map<stri
     const m = collectiveMargin(variants);
     if (m != null) await db.from("curatist_partners").update({ collective_margin: m }).eq("shop", shop).eq("name", name);
   }
+  // A brand renamed while merging spellings: point its items at the final name.
+  for (const it of items) { const n = names.get(brandKey(it.partner)); if (n && !bySupplier.has(it.partner)) it.partner = n; }
+  if (pages < 100) await watchCatalog(shop, items); // only compare full reads, so a cut-off read can't look like removed products
   return { brands: bySupplier.size, added: fresh.length };
+}
+
+// ---------- payout matching ----------
+// What Collective took from your Shopify Payments balance per order (needs the read_shopify_payments_payouts scope;
+// stores without it, or without Shopify Payments, fall back to estimates from partner prices and shipping).
+async function matchPayouts(shop: string, token: string, days: number) {
+  const since = new Date(Date.now() - (days + 14) * 864e5).toISOString().slice(0, 10);
+  const txns: { type: string; amount: unknown; orderId: string | null }[] = [];
+  let after: string | null = null, pages = 0;
+  try {
+    do {
+      const d: any = await gql(shop, token, `query($after: String, $q: String) { shopifyPaymentsAccount { balanceTransactions(first: 100, after: $after, hideTransfers: true, query: $q) {
+        pageInfo { hasNextPage endCursor } nodes { type amount { amount } associatedOrder { id } } } } }`, { after, q: `processed_at:>=${since}` });
+      const conn = d.shopifyPaymentsAccount?.balanceTransactions;
+      if (!conn) break;
+      for (const n of conn.nodes) txns.push({ type: n.type, amount: n.amount?.amount, orderId: n.associatedOrder?.id ?? null });
+      after = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+      pages++;
+    } while (after && pages < 40);
+  } catch (e) {
+    const msg = String(e instanceof Error ? e.message : e);
+    await db.from("curatist_shops").update({ payouts_access: false }).eq("shop", shop);
+    console.log("payouts not readable", shop, msg.slice(0, 120));
+    return 0;
+  }
+  const byOrder = collectiveChargesByOrder(txns);
+  const rows = Object.entries(byOrder).map(([order_id, charged]) => ({ shop, order_id, charged, updated_at: new Date().toISOString() }));
+  for (let i = 0; i < rows.length; i += 500) await db.from("curatist_payouts").upsert(rows.slice(i, i + 500), { onConflict: "shop,order_id" });
+  await db.from("curatist_shops").update({ payouts_access: true }).eq("shop", shop);
+  return rows.length;
+}
+async function payoutsFor(shop: string, orderIds: string[]): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  const ids = [...new Set(orderIds)];
+  for (let i = 0; i < ids.length; i += 300) {
+    const { data } = await db.from("curatist_payouts").select("order_id,charged").eq("shop", shop).in("order_id", ids.slice(i, i + 300));
+    for (const r of data ?? []) out[r.order_id] = Number(r.charged);
+  }
+  return out;
+}
+
+// ---------- margin watch + alerts ----------
+async function floors(shop: string): Promise<Record<string, number>> {
+  const { data: st } = await db.from("curatist_settings").select("min_margin").eq("shop", shop).maybeSingle();
+  const { data: ps } = await db.from("curatist_partners").select("name,min_margin").eq("shop", shop);
+  const base = st?.min_margin == null ? 20 : Number(st.min_margin);
+  const out: Record<string, number> = {};
+  for (const p of ps ?? []) out[p.name] = p.min_margin == null ? base : Number(p.min_margin);
+  return new Proxy(out, { get: (t, k: string) => (k in t ? t[k] : base) });
+}
+
+// Save the new catalog copy and raise alerts for changes since the last one.
+async function watchCatalog(shop: string, items: CatalogItem[]) {
+  const { data: prevRows } = await db.from("curatist_catalog").select("*").eq("shop", shop).limit(20000);
+  const prev: CatalogItem[] = (prevRows ?? []).map((r: any) => ({ variant_id: r.variant_id, product_id: r.product_id, partner: r.partner,
+    title: r.title, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost), status: r.status }));
+  if (prev.length) {
+    const events = catalogAlerts(prev, items, await floors(shop), new Date().toISOString().slice(0, 10)).filter((a) => !a.live);
+    await saveAlerts(shop, events);
+  }
+  const now = new Date().toISOString();
+  const seen = new Set(items.map((i) => i.variant_id));
+  for (let i = 0; i < items.length; i += 500) {
+    await db.from("curatist_catalog").upsert(items.slice(i, i + 500).map((it) => ({ shop, ...it, updated_at: now })), { onConflict: "shop,variant_id" });
+  }
+  const gone = prev.filter((p) => !seen.has(p.variant_id)).map((p) => p.variant_id);
+  for (let i = 0; i < gone.length; i += 200) await db.from("curatist_catalog").delete().eq("shop", shop).in("variant_id", gone.slice(i, i + 200));
+}
+
+// Insert new alerts once (by key). Alerts already dismissed or resolved stay that way.
+async function saveAlerts(shop: string, alerts: Alert[]) {
+  if (!alerts.length) return;
+  const rows = alerts.map((a) => ({ shop, key: a.key, kind: a.kind, live: a.live, partner: a.partner, title: a.title, detail: a.detail,
+    amount: a.amount, order_id: a.order_id ?? null, order_name: a.order_name ?? null, variant_id: a.variant_id ?? null }));
+  for (let i = 0; i < rows.length; i += 500) {
+    await db.from("curatist_alerts").upsert(rows.slice(i, i + 500), { onConflict: "shop,key", ignoreDuplicates: true });
+  }
+}
+
+// Recompute the alerts that clear themselves (late orders, chargebacks, items under your floor) and close the ones that are fixed.
+async function refreshAlerts(shop: string) {
+  const since = new Date(Date.now() - 60 * 864e5).toISOString();
+  const { data: lines } = await db.from("curatist_order_lines").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+  const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).maybeSingle();
+  const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).limit(20000);
+  const { data: ps } = await db.from("curatist_partners").select("name,status").eq("shop", shop);
+  const ended = new Set((ps ?? []).filter((p: any) => p.status === "ended").map((p: any) => p.name));
+  const items: CatalogItem[] = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
+  const ship: Record<string, number> = {};
+  const counts: Record<string, number> = {};
+  for (const l of lines ?? []) if (!l.cancelled_at && Number(l.partner_shipping) > 0) {
+    ship[l.partner] = (ship[l.partner] ?? 0) + Number(l.partner_shipping); counts[l.partner] = (counts[l.partner] ?? 0) + 1;
+  }
+  for (const k in ship) ship[k] = ship[k] / counts[k];
+  const paid = await payoutsFor(shop, (lines ?? []).map((l: any) => l.order_id));
+  const all = [
+    ...orderAlerts(lines ?? [], settings ?? {}, Date.now(), paid),
+    ...catalogAlerts(items, items, await floors(shop), "").filter((a) => a.live),
+    ...shipLossAlerts(items, ship),
+  ].filter((a) => !ended.has(a.partner));
+  await saveAlerts(shop, all);
+  // Live alerts that no longer apply are resolved; one that comes back later reopens.
+  const liveKeys = new Set(all.filter((a) => a.live).map((a) => a.key));
+  const { data: open } = await db.from("curatist_alerts").select("key,resolved_at").eq("shop", shop).eq("live", true);
+  const toResolve = (open ?? []).filter((r: any) => !r.resolved_at && !liveKeys.has(r.key)).map((r: any) => r.key);
+  const toReopen = (open ?? []).filter((r: any) => r.resolved_at && liveKeys.has(r.key)).map((r: any) => r.key);
+  for (let i = 0; i < toResolve.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: new Date().toISOString() }).eq("shop", shop).in("key", toResolve.slice(i, i + 200));
+  for (let i = 0; i < toReopen.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: null, dismissed_at: null }).eq("shop", shop).in("key", toReopen.slice(i, i + 200));
 }
 
 async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
@@ -224,19 +346,23 @@ async function sync(shop: string, token: string, days = 60) {
     after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
     pages++;
   } while (after && pages < 150);
+  let matched = 0;
+  try { matched = await matchPayouts(shop, token, days); } catch (e) { console.error("payouts", e); }
   let catalog = { brands: 0, added: 0 };
   try { catalog = await readCollectiveCatalog(shop, token, seen); } catch (e) { console.error("collective catalog", e); }
+  try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
-  return { orders, lines: saved, brands: catalog.brands, added: catalog.added };
+  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched };
 }
 
 async function currentPlan(shop: string, token: string, app: App) {
   if (app.private) return { plan: "pro", status: "ACTIVE", test: false };
+  // A store in the new plan list keeps its plan name; anything unknown counts as Free.
   try {
     const d: any = await gql(shop, token, `{ currentAppInstallation { activeSubscriptions { name status test } } }`);
     const s = d.currentAppInstallation.activeSubscriptions?.[0];
     const plan = s ? String(s.name).toLowerCase() : "free";
-    return { plan: PLAN_LIMITS[plan] ? plan : "free", status: s?.status ?? "ACTIVE", test: !!s?.test };
+    return { plan: planFor(plan).name, status: s?.status ?? "ACTIVE", test: !!s?.test };
   } catch { return { plan: "free", status: "ACTIVE", test: false }; }
 }
 
@@ -261,7 +387,7 @@ async function webhook(req: Request) {
   const raw = new Uint8Array(await req.arrayBuffer()) as Uint8Array<ArrayBuffer>;
   const given = req.headers.get("x-shopify-hmac-sha256") ?? "";
   let ok = false;
-  for (const a of APPS) if (safeEqual(b64(await hmac(raw, a.secret)), given)) ok = true;
+  for (const a of APPS) if (a.secret && safeEqual(b64(await hmac(raw, a.secret)), given)) ok = true;
   if (!ok) return new Response("unauthorized", { status: 401 });
   const topic = req.headers.get("x-shopify-topic") ?? "";
   const shop = req.headers.get("x-shopify-shop-domain") ?? "";
@@ -283,7 +409,10 @@ async function webhook(req: Request) {
     const tags: string = Array.isArray(body.tags) ? body.tags.join(", ") : (body.tags ?? "");
     if (tags.includes("Shopify Collective")) {
       const d: any = await gql(shop, tok, `query($id: ID!) { order(id: $id) { ${ORDER_FIELDS} } }`, { id: body.admin_graphql_api_id });
-      if (d.order) await saveOrder(shop, d.order, await partnerVendors(shop));
+      if (d.order) {
+        await saveOrder(shop, d.order, await partnerVendors(shop));
+        try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
+      }
     }
   }
   return new Response("ok");
@@ -301,10 +430,6 @@ Deno.serve(async (req) => {
 
   try {
     // ----- public partner page (no sign-in) -----
-    if (action === "egress") { // network check for Shopify's IP allowlist (shows this server's outbound IP, ASN and region)
-      const r = await fetch("https://ipinfo.io/json"); const j = await r.json();
-      return json({ ip: j.ip, org: j.org, country: j.country, region: j.region });
-    }
     if (action === "page" || action === "apply") {
       const { data: st } = await db.from("curatist_settings").select("*").eq("slug", String(body.slug ?? "")).maybeSingle();
       if (!st) return fail("This page isn't available.", 404);
@@ -321,12 +446,29 @@ Deno.serve(async (req) => {
       const { count } = await db.from("curatist_applications").select("id", { count: "exact", head: true })
         .eq("shop", st.shop).eq("email", String(a.email).toLowerCase()).gte("created_at", new Date(Date.now() - 864e5).toISOString());
       if ((count ?? 0) >= 3) return fail("We already have your application. We'll be in touch soon.");
+      // One store can take 40 applications a day in total, so a script that changes the email each time can't flood it.
+      const { count: today } = await db.from("curatist_applications").select("id", { count: "exact", head: true })
+        .eq("shop", st.shop).gte("created_at", new Date(Date.now() - 864e5).toISOString());
+      if ((today ?? 0) >= 40) return fail("We have a lot of applications today. Please try again tomorrow.", 429);
       await db.from("curatist_applications").insert({
         shop: st.shop, brand: clip(a.brand, 120), website: clip(a.website), instagram: clip(a.instagram, 80),
         contact_name: clip(a.contact_name, 120), email: String(a.email).toLowerCase().slice(0, 200), category: clip(a.category, 120),
         ships_from: clip(a.ships_from, 120), message: clip(a.message, 2000), agreed_terms: !!a.agreed_terms,
       });
       return json({ ok: true });
+    }
+
+    // ----- daily refresh (pg_cron, server to server) -----
+    if (action === "cron") {
+      const given = req.headers.get("x-cron-secret") ?? "";
+      if (!CRON_SECRET || !safeEqual(given, CRON_SECRET)) return fail("unauthorized", 401);
+      const { data: shops } = await db.from("curatist_shops").select("*").is("uninstalled_at", null).not("access_token", "is", null);
+      const done: string[] = [];
+      for (const sh of shops ?? []) {
+        try { const t = await tokenFor(sh); if (t) { await sync(sh.shop, t, 30); done.push(sh.shop); } }
+        catch (e) { console.error("cron", sh.shop, e); }
+      }
+      return json({ ok: true, shops: done.length });
     }
 
     // ----- embedded admin (App Bridge token) -----
@@ -357,18 +499,35 @@ Deno.serve(async (req) => {
       token = t.access_token;
       s = await loadShop(shop);
     }
-    const limitFor = (p: string) => PLAN_LIMITS[p] ?? 3;
+    // Plan for this store, saved by "hello". Features (margin watch, every alert kind, export) need Plus or Pro.
+    const plan = planFor(app.private ? "pro" : s?.plan);
+    const ordersLast30 = async () => {
+      const { data } = await db.from("curatist_order_lines").select("order_id").eq("shop", shop).is("cancelled_at", null)
+        .gte("created_at", new Date(Date.now() - 30 * 864e5).toISOString()).limit(20000);
+      return new Set((data ?? []).map((r: any) => r.order_id)).size;
+    };
 
     switch (action) {
       case "hello": {
-        const plan = await currentPlan(shop, token, app);
-        await db.from("curatist_shops").update({ plan: plan.plan, plan_status: plan.status }).eq("shop", shop);
+        const cur = await currentPlan(shop, token, app);
+        await db.from("curatist_shops").update({ plan: cur.plan, plan_status: cur.status }).eq("shop", shop);
+        const p = planFor(cur.plan);
         const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
         const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
-        const { count: openReturns } = await db.from("curatist_returns").select("id", { count: "exact", head: true }).eq("shop", shop).not("status", "in", "(refunded,closed)");
-        return json({ shop, name: s!.name, plan, private: app.private, limit: limitFor(plan.plan), settings, synced: s!.last_sync_at, has_orders: (lines ?? 0) > 0,
-          new_applications: newApps ?? 0, open_returns: openReturns ?? 0 });
+        let alertQ = db.from("curatist_alerts").select("id", { count: "exact", head: true }).eq("shop", shop).is("resolved_at", null).is("dismissed_at", null);
+        if (!p.features) alertQ = alertQ.eq("kind", "late");
+        const { count: openAlerts } = await alertQ;
+        // Refresh in the background when the last read is over 12 hours old, so alerts are current when you open the app.
+        const stale = (lines ?? 0) > 0 && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
+        if (stale) {
+          const job = sync(shop, token, 30).catch((e) => console.error("auto sync", e));
+          (globalThis as any).EdgeRuntime?.waitUntil?.(job);
+        }
+        return json({ shop, name: s!.name, plan: cur, private: app.private, features: p.features,
+          order_cap: Number.isFinite(p.orders) ? p.orders : null, orders_30d: await ordersLast30(),
+          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0,
+          new_applications: newApps ?? 0, open_alerts: openAlerts ?? 0 });
       }
       case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
 
@@ -387,6 +546,55 @@ Deno.serve(async (req) => {
         return json({ orders: data ?? [] });
       }
 
+      case "alerts": {
+        let q = db.from("curatist_alerts").select("*").eq("shop", shop).is("resolved_at", null).is("dismissed_at", null)
+          .order("created_at", { ascending: false }).limit(300);
+        if (!plan.features) q = q.eq("kind", "late");
+        const { data } = await q;
+        const { count: lockedCount } = plan.features ? { count: 0 } : await db.from("curatist_alerts").select("id", { count: "exact", head: true })
+          .eq("shop", shop).is("resolved_at", null).is("dismissed_at", null).neq("kind", "late");
+        return json({ alerts: data ?? [], locked: lockedCount ?? 0 });
+      }
+      case "dismiss_alert": {
+        await db.from("curatist_alerts").update({ dismissed_at: new Date().toISOString() }).eq("shop", shop).eq("id", String(body.id));
+        return json({ ok: true });
+      }
+      case "partner_email": {
+        const name = String(body.partner ?? "");
+        const { data: partner } = await db.from("curatist_partners").select("*").eq("shop", shop).eq("name", name).maybeSingle();
+        let q = db.from("curatist_alerts").select("*").eq("shop", shop).eq("partner", name).is("resolved_at", null).is("dismissed_at", null);
+        if (body.id) q = q.eq("id", String(body.id));
+        const { data: al } = await q;
+        return json(partnerEmail(String(s!.name ?? ""), partner, (al ?? []) as Alert[]));
+      }
+      case "ledger": case "ledger_csv": {
+        const days = Math.min(Math.max(Number(body.days) || 30, 7), 365);
+        const since = new Date(Date.now() - days * 864e5).toISOString();
+        let q = db.from("curatist_order_lines").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+        if (body.partner) q = q.eq("partner", String(body.partner));
+        const { data: lines } = await q;
+        const { data: rets } = await db.from("curatist_returns").select("order_id,partner,label_cost,fee").eq("shop", shop);
+        const rows = ledger(lines ?? [], rets ?? [], await payoutsFor(shop, (lines ?? []).map((l: any) => l.order_id)));
+        if (action === "ledger_csv") {
+          if (!plan.features) return fail("Export is part of Plus and Pro.", 402);
+          return json({ filename: `collective-profit-${days}d.csv`, csv: ledgerCsv(rows) });
+        }
+        return json({ days, totals: ledgerTotals(rows), rows: rows.slice(0, 500), more: Math.max(0, rows.length - 500), payouts_access: s!.payouts_access ?? null });
+      }
+      case "margins": {
+        if (!plan.features) return json({ locked: true, items: [] });
+        const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).eq("status", "ACTIVE").limit(20000);
+        const fl = await floors(shop);
+        const items = (cat ?? []).map((r: any) => {
+          const price = Number(r.price), cost = r.cost == null ? null : Number(r.cost);
+          const m = price > 0 && cost ? Math.round(((price - cost) / price) * 1000) / 10 : null;
+          return { variant_id: r.variant_id, partner: r.partner, title: r.title, price, cost, margin_pct: m, floor: fl[r.partner], updated_at: r.updated_at };
+        }).sort((a: any, b: any) => (a.margin_pct ?? 999) - (b.margin_pct ?? 999));
+        const { data: watch } = await db.from("curatist_alerts").select("*").eq("shop", shop).in("kind", ["cost_up", "price_down", "removed", "ship_loss"])
+          .is("dismissed_at", null).is("resolved_at", null).order("created_at", { ascending: false }).limit(100);
+        return json({ items, changes: watch ?? [] });
+      }
+
       case "partners": {
         const { data } = await db.from("curatist_partners").select("*").eq("shop", shop).order("name");
         return json({ partners: data ?? [] });
@@ -398,6 +606,7 @@ Deno.serve(async (req) => {
         const row = { shop, name, vendors: (p.vendors ?? []).map((v: string) => String(v).trim()).filter(Boolean).slice(0, 20),
           tier: ["standard", "valued", "custom"].includes(p.tier) ? p.tier : "standard",
           margin_pct: p.margin_pct === "" || p.margin_pct == null ? null : Number(p.margin_pct),
+          min_margin: p.min_margin === "" || p.min_margin == null ? null : Number(p.min_margin),
           contact_name: p.contact_name ?? null, contact_email: p.contact_email ?? null, return_address: p.return_address ?? null,
           ships_to: p.ships_to ?? null, status: ["active", "paused", "ended"].includes(p.status) ? p.status : "active",
           notes: p.notes ?? null, updated_at: new Date().toISOString() };
@@ -461,6 +670,7 @@ Deno.serve(async (req) => {
         await db.from("curatist_settings").update({
           return_fee: num(x.return_fee, 5), return_window_days: num(x.return_window_days, 14),
           standard_margin: num(x.standard_margin, 30), valued_margin: num(x.valued_margin, 25), fast_ship_days: num(x.fast_ship_days, 3),
+          min_margin: num(x.min_margin, 20),
           page_title: x.page_title ?? null, page_intro: x.page_intro ?? null, free_ship_note: x.free_ship_note ?? null,
           requirements: Array.isArray(x.requirements) ? x.requirements.map(String).filter(Boolean).slice(0, 15) : [],
           updated_at: new Date().toISOString(),
