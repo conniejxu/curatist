@@ -209,7 +209,7 @@ async function margins() {
     <div><b>${items.length}</b><span class="meta">Partner products for sale</span></div>
     <div><b>${under.length}</b><span class="meta">Under your margin</span></div>
     <div><b>${changes.filter(c => c.kind === 'cost_up' || c.kind === 'price_down').length}</b><span class="meta">Price changes to review</span></div>
-    <div><b>${changes.filter(c => c.kind === 'ship_loss').length}</b><span class="meta">Lose money on their own</span></div>
+    <div><b>${changes.filter(c => c.kind === 'ship_loss').reduce((n, c) => n + (Number(String(c.key).split(':').pop()) || 1), 0)}</b><span class="meta">Lose money on their own</span></div>
   </div>
   ${changes.length ? `<div class="card"><h2>Recent <em>changes</em></h2>${changes.map(c => `<div class="alert"><span class="dot ${AK[c.kind]?.[1] || ''}"></span><div><h3>${esc(c.title)}</h3><p class="meta" style="margin:0">${esc(c.partner)} · ${day(c.created_at)}</p><p style="margin:4px 0 0">${esc(c.detail)}</p></div><div></div></div>`).join('')}</div>` : ''}
   <div class="card" style="overflow-x:auto"><div class="row"><h2>Every partner product, <em>lowest margin first</em></h2>

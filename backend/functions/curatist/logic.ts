@@ -401,6 +401,7 @@ export type Alert = {
 };
 
 const marginOf = (price: number, cost: number | null) => (price > 0 && cost != null && cost > 0 ? ((price - cost) / price) * 100 : null);
+const list = (xs: string[]) => xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")}, and ${xs[xs.length - 1]}`;
 const $ = (n: number) => "$" + (Math.round(n * 100) / 100).toFixed(2).replace(/\.00$/, "");
 
 // Compare the catalog Collective keeps in your store with the last copy we saw.
@@ -443,15 +444,23 @@ export function catalogAlerts(prev: CatalogItem[], next: CatalogItem[], floors: 
         `${partner} may have ended your Collective connection or paused their price list. Check with them before customers notice.`,
       amount: null });
   }
-  // Below your floor right now (clears once fixed).
+  // Below your floor right now (clears once fixed). One alert per partner, so a big catalog doesn't bury the rest.
+  // The count is in the key: when more products slip under, the alert comes back even if you dismissed the old one.
+  const under = new Map<string, { n: CatalogItem; m: number }[]>();
   for (const n of next) {
     if (n.status !== "ACTIVE") continue;
     const m = marginOf(n.price, n.cost), floor = floors[n.partner];
-    if (m != null && floor != null && m < floor - 0.5) {
-      out.push({ key: `below_floor:${n.variant_id}`, kind: "below_floor", live: true, partner: n.partner,
-        title: `${n.title} is under your ${Math.round(floor)}% margin`,
-        detail: `Sells for ${$(n.price)}, you pay ${$(n.cost!)} (${Math.round(m)}%).`, amount: null, variant_id: n.variant_id });
-    }
+    if (m != null && floor != null && m < floor - 0.5) under.set(n.partner, [...(under.get(n.partner) ?? []), { n, m }]);
+  }
+  for (const [partner, rows] of under) {
+    rows.sort((a, b) => a.m - b.m);
+    const floor = Math.round(floors[partner]), one = rows[0];
+    out.push(rows.length === 1
+      ? { key: `below_floor:${partner}:1`, kind: "below_floor", live: true, partner, title: `${one.n.title} is under your ${floor}% margin`,
+          detail: `Sells for ${$(one.n.price)}, you pay ${$(one.n.cost!)} (${Math.round(one.m)}%).`, amount: null, variant_id: one.n.variant_id }
+      : { key: `below_floor:${partner}:${rows.length}`, kind: "below_floor", live: true, partner,
+          title: `${rows.length} ${partner} products are under your ${floor}% margin`,
+          detail: `Lowest: ${list(rows.slice(0, 3).map((r) => `${r.n.title} (${Math.round(r.m)}%)`))}. The Margins tab lists them all.`, amount: null });
   }
   return out;
 }
@@ -460,16 +469,24 @@ export function catalogAlerts(prev: CatalogItem[], next: CatalogItem[], floors: 
 // avgShip: partner -> average partner shipping charged per order.
 export function shipLossAlerts(items: CatalogItem[], avgShip: Record<string, number>): Alert[] {
   const out: Alert[] = [];
+  const by = new Map<string, { n: CatalogItem; loss: number }[]>();
   for (const n of items) {
     const ship = avgShip[n.partner];
     if (n.status !== "ACTIVE" || n.cost == null || !ship) continue;
     const keep = n.price - n.cost;
-    if (keep < ship) {
-      out.push({ key: `ship_loss:${n.variant_id}`, kind: "ship_loss", live: true, partner: n.partner,
-        title: `${n.title} loses money on its own`,
-        detail: `You keep ${$(keep)}, but ${n.partner} usually charges ${$(ship)} to ship. Bundle it, raise the price, or set a free shipping minimum.`,
-        amount: round(ship - keep), variant_id: n.variant_id });
-    }
+    if (keep < ship) by.set(n.partner, [...(by.get(n.partner) ?? []), { n, loss: ship - keep }]);
+  }
+  for (const [partner, rows] of by) {
+    rows.sort((a, b) => b.loss - a.loss);
+    const ship = avgShip[partner], one = rows[0];
+    out.push(rows.length === 1
+      ? { key: `ship_loss:${partner}:1`, kind: "ship_loss", live: true, partner, title: `${one.n.title} loses money on its own`,
+          detail: `You keep ${$(one.n.price - one.n.cost!)}, but ${partner} usually charges ${$(ship)} to ship. Bundle it, raise the price, or set a free shipping minimum.`,
+          amount: round(one.loss), variant_id: one.n.variant_id }
+      : { key: `ship_loss:${partner}:${rows.length}`, kind: "ship_loss", live: true, partner,
+          title: `${rows.length} ${partner} products lose money on their own`,
+          detail: `${partner} usually charges ${$(ship)} to ship, more than you keep on ${rows.length > 3 ? `${rows.slice(0, 3).map((r) => r.n.title).join(", ")}, and ${rows.length - 3} more` : list(rows.map((r) => r.n.title))}. Bundle them, raise prices, or set a free shipping minimum.`,
+          amount: null });
   }
   return out;
 }
