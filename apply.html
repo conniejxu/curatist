@@ -17,14 +17,14 @@ h1 em,h2 em{font-style:italic}
 h2{font:400 26px/1.15 Newsreader,serif;color:var(--ink);margin:0 0 8px}
 p{margin:0 0 12px;text-wrap:pretty}
 .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;margin:0 0 16px}
-ul{margin:6px 0 0;padding-left:20px}li{margin:6px 0}
+ul,ol{margin:6px 0 12px;padding-left:20px}li{margin:6px 0;text-wrap:pretty}
 label{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}
 input,textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fff}
 textarea{min-height:90px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
 .check{display:flex;gap:10px;align-items:flex-start;font-weight:400;font-size:14px}
 .check input{width:auto;margin-top:4px}
-.b{font:inherit;font-weight:600;border-radius:999px;padding:12px 22px;border:0;background:var(--ink);color:#fffdf9;cursor:pointer;margin-top:16px}
+.b{display:inline-block;text-decoration:none;font:inherit;font-weight:600;border-radius:999px;padding:12px 22px;border:0;background:var(--ink);color:#fffdf9;cursor:pointer;margin-top:16px}
 .b:disabled{opacity:.5}
 .meta{color:var(--mute);font-size:13px}
 .err{color:var(--bad)}
@@ -59,30 +59,15 @@ post({ action: 'page', slug }).then(p => {
     <li>Our standard margin is ${esc(p.standard_margin)}% of retail${p.valued_margin != null && p.valued_margin !== p.standard_margin ? `, or ${esc(p.valued_margin)}% for long-term partners` : ''}.</li>
     <li>Returns are accepted within ${esc(p.return_window_days)} days of delivery. We send the customer a prepaid label and ask you for your return address.</li></ul></div>
   ${(p.requirements || []).length ? `<div class="card"><h2>What we <em>look for</em></h2><ul>${p.requirements.map(r => `<li>${esc(r)}</li>`).join('')}</ul></div>` : ''}
-  <form class="card" id="f"><h2>Apply to <em>join us</em></h2>
-    <div class="two"><div><label>Brand name</label><input name="brand" required maxlength="120"></div>
-    <div><label>Your name</label><input name="contact_name" maxlength="120"></div></div>
-    <div class="two"><div><label>Email</label><input name="email" type="email" required maxlength="200"></div>
-    <div><label>Website</label><input name="website" maxlength="300" placeholder="yourbrand.com"></div></div>
-    <div class="two"><div><label>Instagram</label><input name="instagram" maxlength="80" placeholder="@yourbrand"></div>
-    <div><label>What you make</label><input name="category" maxlength="120" placeholder="e.g. harnesses, cat toys"></div></div>
-    <label>Where you ship from</label><input name="ships_from" maxlength="120" placeholder="City, state">
-    <label>Anything else we should know</label><textarea name="message" maxlength="2000"></textarea>
-    <input class="hp" name="website_url_confirm" tabindex="-1" autocomplete="off">
-    <label class="check"><input type="checkbox" name="agreed_terms"> I've read the terms above and my brand can meet them.</label>
-    <button class="b" id="go">Send application</button><p class="meta" id="msg"></p></form>
+  <div class="card"><h2>Find us on <em>Shopify Collective</em></h2>
+    <p>Brands connect with ${esc(p.store)} right inside Shopify, with no form to fill out.</p>
+    <ol><li>Add Shopify Collective to your store as a supplier.</li>
+    <li>In your Shopify admin, open Collective: Supplier, then Discovery.</li>
+    <li>Search for ${esc(p.store)} and select Invite to sell.</li>
+    <li>Choose the price list you'd like to offer us and send your invite.</li></ol>
+    <p>We review every invite against the terms above and reply through Shopify Collective.</p>
+    <a class="b" href="https://www.shopify.com/collective/supplier" target="_blank" rel="noopener">Get Shopify Collective</a></div>
   <p class="foot">Powered by The Collectivist</p>`;
-  const f = document.getElementById('f');
-  f.onsubmit = async e => {
-    e.preventDefault();
-    const go = document.getElementById('go'), msg = document.getElementById('msg');
-    const v = Object.fromEntries(new FormData(f));
-    go.disabled = true; msg.textContent = '';
-    try {
-      await post({ action: 'apply', slug, website_url_confirm: v.website_url_confirm, application: { ...v, agreed_terms: !!v.agreed_terms } });
-      f.innerHTML = `<h2>Thank you, <em>we got it</em></h2><p>${esc(p.store)} will review your brand and reply by email.</p>`;
-    } catch (err) { msg.innerHTML = `<span class="err">${esc(err.message)}</span>`; go.disabled = false; }
-  };
 }).catch(e => { m.innerHTML = `<h1>Page <em>not found</em></h1><p class="meta">${esc(e.message)}</p>`; });
 })();
 </script>
