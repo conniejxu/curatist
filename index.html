@@ -76,8 +76,10 @@ dialog::backdrop{background:rgba(30,25,20,.35)}
 .sw input{appearance:none;width:42px;height:24px;border-radius:999px;background:#d8d0c5;position:relative;flex:none;cursor:pointer;border:0;padding:0;transition:background .15s}
 .sw input::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s}
 .sw input:checked{background:var(--good)}.sw input:checked::after{left:21px}
+.rad{display:flex;gap:10px;align-items:flex-start;cursor:pointer;font-weight:400;font-size:14px;margin:12px 0}.rad input{width:18px;height:18px;margin:2px 0 0;flex:none;accent-color:var(--good)}
 @media(max-width:820px){.tabs{display:none}.tabsel{display:block;width:100%;margin:0 0 16px;font-weight:600}}
-@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}.alert{grid-template-columns:auto 1fr}.alert .acts{grid-column:2;justify-content:flex-start}}
+@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}.alert{grid-template-columns:auto 1fr}.alert .acts{grid-column:2;justify-content:flex-start}
+  table.rqt tr:first-child{display:none}table.rqt tr{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:10px 0;border-bottom:1px solid var(--line)}table.rqt td{border:0;padding:0;text-align:left}table.rqt td.num{text-align:right}table.rqt td.acts{grid-column:1/-1;text-align:left;padding-top:6px}}
 </style>
 </head>
 <body>
@@ -134,6 +136,7 @@ const INFO = {
   grade: ['How grades work', `<p>Every store that uses The Collectivist grades its partners the same way, using its own shipping window. On-time shipping counts for half. Cancellations count for 20%, refunds for 15%, and orders still waiting past the store's shipping window for 15%.</p><p>A is 90 or more, B is 75 or more, C is 60 or more, and anything lower is D. A partner needs 3 orders in the period for a grade.</p>`],
   standing: ['Your standing', `<p><strong>Strong</strong> means an A with nothing open. <strong>Watch</strong> means a B, an order running late, or an open alert. <strong>At risk</strong> means a C or D, two or more late orders, a chargeback, products going off sale, or a retailer that paused you.</p>`],
   sharing: ['What partners see', `<p>When you share, each partner brand that also uses The Collectivist sees its own scorecard from your store: its grade, shipping times, cancellations, refunds, your margin on its products against your target, your shipping window, and your open alerts about its orders and prices.</p><p>They never see your profit, sales totals, other partners, tiers, notes, contacts, or anything about your customers. We only link a brand to your store after its orders and yours point at each other, so a store can't pose as your partner. Turn this off any time.</p>`],
+  requirement: ['Margin requirement', `<p>The margin every partner must give you on Shopify Collective, and the date it starts. Margin is your price minus what you pay, as a share of your price.</p><p>Collective doesn't let a retailer change what it pays a partner. Only the partner can, by adding you to a price list with a bigger margin. So when a product is under your requirement, we can email the partner, raise your own price until the margin is met (rounded up to a whole dollar), or hide the product until it's fixed. Every change can be undone.</p>`],
   link: ['How retailers are linked', `<p>Retailers that also use The Collectivist are linked to you automatically. We match your Collective order numbers with theirs, so only real partners are linked.</p><p>A linked retailer that chooses to share shows you the exact scorecard they see. Everyone else is graded from your own orders, with the same formula their app would use.</p>`],
 };
 const info = k => `<button type="button" class="info" data-info="${k}" aria-label="${esc(INFO[k][0])}">i</button>`;
@@ -245,10 +248,71 @@ function retailerCard(r) {
       <span>Your grade there</span><span>${esc(v.grade)}${v.score != null ? ` <span class="meta">(${v.score})</span>` : ''}${v.status !== 'active' ? ` · <span class="neg">${esc(v.status)}</span>` : ''}</span>
       <span>Their margin on you</span><span>${pct(v.margin_pct)}${v.target_margin != null ? ` <span class="meta">(target ${Math.round(v.target_margin)}%)</span>` : ''}</span>
       <span>Their shipping window</span><span>${v.fast_ship_days} days</span>
+      ${v.requirement ? `<span>Their margin requirement</span><span>${v.requirement.margin}%${v.requirement.from ? ` from ${esc(longDay(v.requirement.from))}` : ''}${v.requirement.exempt ? ' <span class="meta">(you\'re let off)</span>' : v.requirement.products_under ? ` · <span class="neg">${v.requirement.products_under} of yours under it</span>` : ' · all yours meet it'}</span>` : ''}
     </div>${v.alerts.length ? `<p class="meta" style="margin:8px 0 2px">Their open alerts about you</p>${v.alerts.slice(0, 6).map(a => `<p class="flag">• ${esc(a.title)}</p>`).join('')}${v.alerts.length > 6 ? `<p class="meta">and ${v.alerts.length - 6} more</p>` : ''}` : '<p class="meta" style="margin:8px 0 0">No open alerts about you.</p>'}</div>` : ''}
     ${r.tips.length ? `<h3 style="margin-top:14px">How to improve</h3><ol class="tips">${r.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ol>` : (o || v ? '<p class="meta" style="margin-top:12px">Nothing to fix here. Keep it up.</p>' : '')}
     ${linkNote}
   </div>`;
+}
+
+// ---------- Margin requirement ----------
+const longDay = d => d ? new Date(d + 'T12:00:00').toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : '';
+function requirementCard(rq) {
+  const r = rq.requirement;
+  if (!r || rq.editing) return `<form class="card" id="rqf"><h2>Your partner margin <em>requirement</em>${info('requirement')}</h2>
+    <p class="meta">Set the margin every partner must give you. We warn partners before it starts, and from that day you can raise your price or hide anything still under it.</p>
+    <div class="two"><div><label>Required margin %</label><input name="margin" type="number" step="0.5" min="1" max="89" value="${r ? r.margin : (S.settings.standard_margin ?? 30)}"></div>
+    <div><label>Starts on</label><input name="from" type="date" value="${r?.from || ''}"></div></div>
+    <label>When a product is under it</label>
+    <label class="rad"><input type="radio" name="mode" value="tap" ${S.settings.enforce_mode !== 'auto' ? 'checked' : ''}><span>I approve each fix<br><span class="meta">We list each product with its new price. Nothing changes until you tap.</span></span></label>
+    <label class="rad"><input type="radio" name="mode" value="auto" ${S.settings.enforce_mode === 'auto' ? 'checked' : ''}><span>Fix them automatically<br><span class="meta">Every day from the start date, we raise prices by up to 25% to meet it, and hide products that would need more. You can undo any change.</span></span></label>
+    <div class="row" style="justify-content:flex-start;gap:8px;margin-top:6px"><button class="b sm">Save requirement</button>${r ? '<button type="button" class="b ghost sm" id="rqCancel">Cancel</button><button type="button" class="b ghost sm" id="rqOff">Turn off</button>' : ''}</div></form>`;
+  const when = r.from ? longDay(r.from) : 'now';
+  const prods = rq.products, parts = rq.partners;
+  const raiseOk = prods.filter(p => p.max_raise_pct <= 25);
+  return `<div class="card" id="rqc">
+    <div class="row"><div><h2>${r.margin}% partner <em>margin</em>${info('requirement')}</h2>
+      <p class="meta" style="margin:0">${rq.active ? 'In effect since ' + esc(when) : 'Starts ' + esc(when)} · ${S.settings.enforce_mode === 'auto' ? 'fixed automatically' : 'you approve each fix'} · ${prods.length} product${prods.length === 1 ? '' : 's'} from ${parts.length} partner${parts.length === 1 ? '' : 's'} under it</p></div>
+      <button class="b ghost sm" id="rqEdit">Edit</button></div>
+    ${!rq.can_write ? `<div class="lock" style="margin-top:12px"><p><strong>Allow The Collectivist to edit products</strong> so it can raise your prices or hide products. It only touches partner products you choose.</p><button class="b sm" id="rqAllow">Allow</button></div>` : ''}
+    ${parts.length ? `<h3 style="margin-top:14px">Partners under it</h3><table class="rqt"><tr><th>Partner</th><th class="num">Products</th><th></th></tr>
+      ${parts.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${p.products}</td><td class="num acts"><button class="b ghost sm" data-rqmail="${esc(p.name)}">Email ${esc(p.name)}</button> <button class="b ghost sm" data-rqex="${esc(p.name)}">Let them off</button></td></tr>`).join('')}</table>` : '<p style="margin-top:12px">Every partner product meets it. Nice.</p>'}
+    ${rq.exempt.length ? `<p class="meta" style="margin-top:8px">Let off: ${rq.exempt.map(n => `${esc(n)} <button class="b ghost sm" data-rqin="${esc(n)}">Hold to it</button>`).join(' ')}</p>` : ''}
+    ${prods.length ? `<h3 style="margin-top:16px">Products under ${r.margin}%</h3>
+      ${rq.can_write ? `<div class="row" style="justify-content:flex-start;gap:8px;margin:6px 0 4px">${raiseOk.length ? `<button class="b sm" id="rqRaiseAll">Raise ${raiseOk.length} price${raiseOk.length === 1 ? '' : 's'} (up to 25% each)</button>` : ''}${prods.length > raiseOk.length ? `<button class="b ghost sm" id="rqHideRest">Hide the other ${prods.length - raiseOk.length}</button>` : ''}</div>` : ''}
+      <div style="overflow-x:auto"><table class="rqt"><tr><th>Product</th><th>Partner</th><th class="num">Margin now</th><th class="num">Price</th><th></th></tr>
+      ${prods.slice(0, 200).map(p => { const v = p.variants; const one = v.length === 1;
+        return `<tr><td>${esc(p.title)}${one ? '' : `<br><span class="meta">${v.length} variants</span>`}</td><td>${esc(p.partner)}</td><td class="num neg">${Math.round(p.worst_margin)}%</td>
+        <td class="num">${one ? `$${v[0].price.toFixed(2)} → $${v[0].new_price.toFixed(2)}` : `up to ${p.max_raise_pct}% more`}</td>
+        <td class="num acts">${rq.can_write ? `<button class="b ghost sm" data-rqfix="${esc(p.product_id)}" data-how="raise">Raise</button> <button class="b ghost sm" data-rqfix="${esc(p.product_id)}" data-how="draft">Hide</button>` : ''}</td></tr>`; }).join('')}</table></div>
+      ${prods.length > 200 ? `<p class="meta">Showing the 200 lowest. Fixing these brings up the rest.</p>` : ''}` : ''}
+    ${rq.fixes.length ? `<h3 style="margin-top:16px">Recent changes</h3>${rq.fixes.slice(0, 15).map(f => `<div class="row" style="padding:6px 0;border-bottom:1px solid var(--line)"><span>${f.action === 'raise' ? 'Raised' : 'Hid'} <strong>${esc(f.title)}</strong> <span class="meta">${esc(f.partner)} · ${day(f.created_at)}${f.by_auto ? ' · automatic' : ''}${f.action === 'raise' && f.prices?.length === 1 ? ` · $${Number(f.prices[0].old_price).toFixed(2)} → $${Number(f.prices[0].new_price).toFixed(2)}` : ''}</span></span>${f.undone_at ? '<span class="meta">Undone</span>' : `<button class="b ghost sm" data-rqundo="${esc(f.id)}">Undo</button>`}</div>`).join('')}` : ''}
+  </div>`;
+}
+function wireRequirement(rq) {
+  const again = async () => { const fresh = await call('requirement'); const box = document.getElementById('rqc') || document.getElementById('rqf'); box.outerHTML = requirementCard(fresh); wireRequirement(fresh); };
+  const form = document.getElementById('rqf');
+  if (form) {
+    form.onsubmit = async e => { e.preventDefault(); const v = Object.fromEntries(new FormData(form));
+      try { await call('save_requirement', { requirement: { margin: v.margin, from: v.from, mode: v.mode, exempt: rq.exempt } }); S = await call('hello'); toast('Requirement saved'); margins().catch(fail); } catch (err) { toast(err.message, true); } };
+    const c = document.getElementById('rqCancel'); if (c) c.onclick = () => { rq.editing = false; form.outerHTML = requirementCard(rq); wireRequirement(rq); };
+    const off = document.getElementById('rqOff'); if (off) off.onclick = async () => { try { await call('save_requirement', { requirement: { margin: '', from: '', mode: 'tap' } }); S = await call('hello'); toast('Requirement turned off'); margins().catch(fail); } catch (err) { toast(err.message, true); } };
+    return;
+  }
+  document.getElementById('rqEdit').onclick = () => { rq.editing = true; document.getElementById('rqc').outerHTML = requirementCard(rq); wireRequirement(rq); };
+  const allow = document.getElementById('rqAllow');
+  if (allow) allow.onclick = async () => { try { const r = await shopify.scopes.request(['write_products']); if (r?.result === 'granted-all') { toast('Allowed'); again(); } } catch (err) { toast('Shopify didn\'t allow it. Try again from Settings > Apps.', true); } };
+  const fix = async (ids, how) => { try { const r = await call('requirement_fix', { product_ids: ids, how }); toast(`${how === 'raise' ? 'Raised' : 'Hid'} ${r.done} product${r.done === 1 ? '' : 's'}${r.failed.length ? `. ${r.failed.length} didn't change` : ''}`, !!r.failed.length); again(); } catch (err) { toast(err.message, true); } };
+  out.querySelectorAll('[data-rqfix]').forEach(b => b.onclick = () => { b.disabled = true; fix([b.dataset.rqfix], b.dataset.how); });
+  const ra = document.getElementById('rqRaiseAll'); if (ra) ra.onclick = () => { ra.disabled = true; fix(rq.products.filter(p => p.max_raise_pct <= 25).map(p => p.product_id), 'raise'); };
+  const hr = document.getElementById('rqHideRest'); if (hr) hr.onclick = () => { hr.disabled = true; fix(rq.products.filter(p => p.max_raise_pct > 25).map(p => p.product_id), 'draft'); };
+  out.querySelectorAll('[data-rqundo]').forEach(b => b.onclick = async () => { b.disabled = true; try { await call('requirement_undo', { id: b.dataset.rqundo }); toast('Undone'); again(); } catch (err) { toast(err.message, true); } });
+  out.querySelectorAll('[data-rqmail]').forEach(b => b.onclick = async () => { try { const m = await call('requirement_email', { partner: b.dataset.rqmail });
+    if (!m.to) toast(`Add a contact email for ${b.dataset.rqmail} on the Partners tab to fill this in`, true);
+    open(`mailto:${encodeURIComponent(m.to)}?subject=${encodeURIComponent(m.subject)}&body=${encodeURIComponent(m.body)}`, '_blank'); } catch (err) { toast(err.message, true); } });
+  const setEx = async list => { try { await call('save_requirement', { requirement: { margin: rq.requirement.margin, from: rq.requirement.from, mode: S.settings.enforce_mode, exempt: list } }); again(); } catch (err) { toast(err.message, true); } };
+  out.querySelectorAll('[data-rqex]').forEach(b => b.onclick = () => setEx([...rq.exempt, b.dataset.rqex]));
+  out.querySelectorAll('[data-rqin]').forEach(b => b.onclick = () => setEx(rq.exempt.filter(n => n !== b.dataset.rqin)));
 }
 
 async function mailPartner(name) {
@@ -300,9 +364,10 @@ async function margins() {
     return wirePlans();
   }
   out.innerHTML = `<div class="card empty">Loading margins…</div>`;
-  const { items, changes } = await call('margins');
+  const [{ items, changes }, rq] = await Promise.all([call('margins'), call('requirement')]);
   const under = items.filter(i => i.margin_pct != null && i.margin_pct < i.floor);
   out.innerHTML = `
+  ${requirementCard(rq)}
   <div class="stat">
     <div><b>${items.length}</b><span class="meta">Partner products for sale</span></div>
     <div><b>${under.length}</b><span class="meta">Under your margin</span></div>
@@ -315,7 +380,8 @@ async function margins() {
     <table id="mt"><tr><th>Product</th><th>Partner</th><th class="num">Your price</th><th class="num">You pay</th><th class="num">Margin</th></tr>
     ${items.map(i => `<tr data-q="${esc((i.title + ' ' + i.partner).toLowerCase())}"><td>${esc(i.title)}</td><td>${esc(i.partner)}</td><td class="num">$${i.price.toFixed(2)}</td><td class="num">${i.cost != null ? '$' + i.cost.toFixed(2) : '–'}</td>
       <td class="num ${i.margin_pct != null && i.margin_pct < i.floor ? 'neg' : ''}">${i.margin_pct != null ? i.margin_pct + '%' : '–'}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No partner products found yet. Refresh orders to read them.</td></tr>'}</table></div>
-  <p class="meta">Margin is your price minus what you pay, as a share of your price. You're warned below ${esc(S.settings.min_margin ?? 20)}%. Change that in Settings, or for one partner on the Partners tab.</p>`;
+  <p class="meta">Margin is your price minus what you pay, as a share of your price. You're warned below ${esc(S.settings.min_margin ?? 20)}%${rq.requirement && rq.active ? `, or ${esc(rq.requirement.margin)}% for partners under your requirement` : ''}. Change that in Settings, or for one partner on the Partners tab.</p>`;
+  wireRequirement(rq);
   const q = document.getElementById('mq');
   q.oninput = () => { const v = q.value.toLowerCase(); document.querySelectorAll('#mt tr[data-q]').forEach(r => r.style.display = r.dataset.q.includes(v) ? '' : 'none'); };
 }
