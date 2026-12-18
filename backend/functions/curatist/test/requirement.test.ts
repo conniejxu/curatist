@@ -45,7 +45,7 @@ assert.match(before.body, /Starting January 1, 2027/);
 assert.match(before.body, /Leash: 5% today/);
 assert.ok(!before.body.includes("\u2014"), "no em dashes");
 const after = requirementEmail("Fur Elise Pets", null, under, req, "2027-01-05");
-assert.match(after.body, /We now ask every partner/);
+assert.match(after.body, /now needs to be at least 30%/);
 
 // Supplier side: what the retailer shares about the requirement.
 const card: any = { grade: "A", score: 95, status: "active", on_time_pct: 100, avg_ship_days: 1, late_open: 0, cancel_pct: 0, refund_pct: 0, orders: 5, units: 9, margin_pct: 25, agreed_margin: 30, flags: [] };
@@ -58,3 +58,22 @@ const tips = improvementTips({ retailer: "Fur Elise Pets", late_open: 0, late_or
 assert.match(tips[0], /Fur Elise Pets will require from January 1 a 30% margin, and 2 of your products are under it/);
 
 console.log("requirement tests passed");
+
+// Per-partner margins: Valued tier and agreed margins override the requirement.
+{
+  const { partnerMargin } = await import("../logic.ts");
+  const r = { margin: 30, from: "2027-01-01" };
+  assert.equal(partnerMargin(r, { tier: "standard" }, { valued_margin: 25 }), 30);
+  assert.equal(partnerMargin(r, { tier: "valued" }, { valued_margin: 25 }), 25);
+  assert.equal(partnerMargin(r, { tier: "valued", margin_pct: 27 }, { valued_margin: 25 }), 27);
+  assert.equal(partnerMargin(r, null, null), 30);
+  const items = [
+    { variant_id: "a", product_id: "A", partner: "Goldie", title: "Bowl", price: 100, cost: 74, status: "ACTIVE" },
+    { variant_id: "b", product_id: "B", partner: "Fable", title: "Ball", price: 100, cost: 74, status: "ACTIVE" },
+  ];
+  const under = underRequirement(items, r, new Set(), { Goldie: 25 });
+  assert.deepEqual(under.map((p) => [p.partner, p.required]), [["Fable", 30]]);   // Goldie at 26% meets its 25%
+  const under2 = underRequirement([{ ...items[0], cost: 80 }], r, new Set(), { Goldie: 25 });
+  assert.equal(under2[0].variants[0].new_price, 107);                          // 80 / 0.75 = 106.67 -> 107
+  console.log("per-partner margin tests passed");
+}

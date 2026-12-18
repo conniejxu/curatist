@@ -12,7 +12,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { benchmark, brandKey, catalogAlerts, collectiveChargesByOrder, collectiveMargin, improvementTips, isSupplierOrder, ledger, ledgerCsv, ledgerTotals,
   autoAction, linkMatches, linkVerified, nicerName, requirementActive, requirementEmail, requirementOf, underRequirement, orderAlerts, parseOrder, parseSupplierOrder, partnerEmail, planFor, retailerCards, scorecards, sharedView,
-  shipLossAlerts, standingOf, supplierForProduct, type Alert, type CatalogItem, type OrderLine, type SupplierOrder } from "./logic.ts";
+  partnerMargin, shipLossAlerts, standingOf, supplierForProduct, type Alert, type CatalogItem, type OrderLine, type SupplierOrder } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -283,8 +283,8 @@ async function payoutsFor(shop: string, orderIds: string[]): Promise<Record<stri
 
 // ---------- margin watch + alerts ----------
 async function floors(shop: string): Promise<Record<string, number>> {
-  const { data: st } = await db.from("curatist_settings").select("min_margin,required_margin,required_from").eq("shop", shop).maybeSingle();
-  const { data: ps } = await db.from("curatist_partners").select("name,min_margin,requirement_exempt").eq("shop", shop);
+  const { data: st } = await db.from("curatist_settings").select("min_margin,required_margin,required_from,valued_margin").eq("shop", shop).maybeSingle();
+  const { data: ps } = await db.from("curatist_partners").select("name,min_margin,requirement_exempt,tier,margin_pct").eq("shop", shop);
   // Once a margin requirement starts, it is the warning line for every partner you haven't let off.
   const req = requirementOf(st);
   const reqOn = requirementActive(req, new Date().toISOString().slice(0, 10));
@@ -293,7 +293,7 @@ async function floors(shop: string): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
   for (const p of ps ?? []) {
     const own = p.min_margin == null ? warn : Number(p.min_margin);
-    out[p.name] = reqOn && !p.requirement_exempt ? Math.max(own, req!.margin) : own;
+    out[p.name] = reqOn && !p.requirement_exempt ? Math.max(own, partnerMargin(req!, p, st)) : own;
   }
   return new Proxy(out, { get: (t, k: string) => (k in t ? t[k] : base) });
 }
@@ -321,11 +321,13 @@ async function watchCatalog(shop: string, items: CatalogItem[]) {
 async function requirementState(shop: string) {
   const { data: st } = await db.from("curatist_settings").select("*").eq("shop", shop).maybeSingle();
   const req = requirementOf(st);
-  const { data: ps } = await db.from("curatist_partners").select("name,requirement_exempt,contact_email,contact_name").eq("shop", shop);
+  const { data: ps } = await db.from("curatist_partners").select("name,requirement_exempt,contact_email,contact_name,tier,margin_pct").eq("shop", shop);
   const exempt = new Set((ps ?? []).filter((p: any) => p.requirement_exempt).map((p: any) => p.name as string));
+  const margins: Record<string, number> = {};
+  if (req) for (const p of ps ?? []) margins[p.name] = partnerMargin(req, p, st);
   const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).eq("status", "ACTIVE").limit(20000);
   const items: CatalogItem[] = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
-  return { st, req, exempt, partners: ps ?? [], products: req ? underRequirement(items, req, exempt) : [] };
+  return { st, req, exempt, margins, partners: ps ?? [], products: req ? underRequirement(items, req, exempt, margins) : [] };
 }
 async function canWriteProducts(shop: string, token: string) {
   try {
@@ -541,7 +543,8 @@ async function retailersView(shop: string, days: number) {
     if (req) {
       const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", link.retailer_shop).eq("partner", link.partner).eq("status", "ACTIVE").limit(5000);
       const items = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
-      reqInfo = { margin: req.margin, from: req.from, products_under: underRequirement(items, req).length, exempt: !!partner?.requirement_exempt };
+      const m = partnerMargin(req, partner, st);
+      reqInfo = { margin: m, from: req.from, products_under: underRequirement(items, req, new Set(), { [link.partner]: m }).length, exempt: !!partner?.requirement_exempt };
     }
     if (card) shared.set(key, sharedView(card, al ?? [], st, reqInfo));
   }
@@ -753,12 +756,13 @@ Deno.serve(async (req) => {
       }
       case "requirement": {
         if (!plan.features) return json({ locked: true });
-        const { req, exempt, products } = await requirementState(shop);
+        const { req, exempt, products, margins } = await requirementState(shop);
         const { data: fixes } = await db.from("curatist_fixes").select("*").eq("shop", shop).order("created_at", { ascending: false }).limit(50);
         const byPartner: Record<string, number> = {};
         for (const p of products) byPartner[p.partner] = (byPartner[p.partner] ?? 0) + 1;
         return json({ requirement: req, active: requirementActive(req, new Date().toISOString().slice(0, 10)), products: products.slice(0, 500),
-          partners: Object.entries(byPartner).map(([name, n]) => ({ name, products: n })).sort((a, b) => b.products - a.products),
+          partners: Object.entries(byPartner).map(([name, n]) => ({ name, products: n, margin: margins[name] ?? req?.margin })).sort((a, b) => b.products - a.products),
+          margins: Object.entries(margins).filter(([, m]) => m !== req?.margin).map(([name, margin]) => ({ name, margin })),
           exempt: [...exempt], can_write: await canWriteProducts(shop, token), fixes: fixes ?? [] });
       }
       case "requirement_fix": {
@@ -782,11 +786,11 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
       case "requirement_email": {
-        const { req, products, partners } = await requirementState(shop);
+        const { req, products, partners, margins } = await requirementState(shop);
         if (!req) return fail("Set your margin requirement first.");
         const name = String(body.partner ?? "");
         const partner = partners.find((p: any) => p.name === name) ?? null;
-        return json(requirementEmail(String(s!.name ?? ""), partner, products.filter((p) => p.partner === name), req, new Date().toISOString().slice(0, 10)));
+        return json(requirementEmail(String(s!.name ?? ""), partner, products.filter((p) => p.partner === name), { ...req, margin: margins[name] ?? req.margin }, new Date().toISOString().slice(0, 10)));
       }
       case "save_requirement": {
         const r = body.requirement ?? {};
