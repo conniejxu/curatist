@@ -76,6 +76,26 @@ Deploy order (nothing here is live until these run):
 
 Tests: `node --experimental-strip-types backend/functions/curatist/test/profit.test.ts`.
 
+## Dec 18, 2026: supplier side (Retailers tab)
+
+For stores whose products sell in other stores through Collective. It shows how each retailer sees you, so you can fix things before a retailer cuts you.
+
+- **Your own orders:** Collective creates an order in the supplier's store for each retailer sale (tagged `Shopify Collective` plus the retailer's name, created by the Collective channel, with the retailer's order number in the custom attributes). These are saved to `curatist_supplier_orders` and never counted as partner orders. Each retailer gets a grade with the same formula as the retailer-side scorecard (`gradeOf`), plus late orders by number, on-time trend, cancellations, and refunds.
+- **What a retailer sees:** when the retailer also uses The Collectivist, the two stores are linked only after order numbers point at each other both ways (`linkMatches`), so a store can't pose as a partner by copying a name. If that retailer turned on sharing (Settings, or the one-time card on Alerts; off until they say yes), the supplier sees its exact scorecard: grade, margin against the retailer's target, shipping window, status, and open alerts about its orders and prices. Never shared: profit, sales totals, other partners, tiers, notes, contacts, or customers.
+- **Standing and tips:** Strong, Watch, or At risk per retailer, and the few changes that would lift it most ("Ship #3121 now", "4 orders took longer than 3 days").
+- **Benchmark:** a typical partner across sharing stores, shown only with 5 or more graded partners.
+- Free on every plan for now.
+
+Deploy order (nothing here is live until these run):
+1. Run `backend/curatist-supplier-view.sql` in Supabase.
+2. Deploy `bundle.ts` as function `curatist`.
+3. Merge the pages (index.html, eg.html, fe.html).
+4. Open the app on Elise Galleria (a supplier to Fur Elise) and press Refresh orders. Check that the Retailers tab shows Fur Elise Pets with the right order count, and that Elise Galleria's Scorecards don't list Fur Elise as a partner.
+
+Not confirmed until the first real run: the exact attribute name Collective uses for the retailer's order number on supplier orders. The parser accepts "<Retailer> order", "<Retailer> orders", and "Retailer order number" forms.
+
+Tests: `node --experimental-strip-types backend/functions/curatist/test/supplier-view.test.ts`.
+
 ## Next round ideas
 
-Automatic return labels, partner email reminders for late orders, brand-side view (stockist performance, $39 Brand plan), Collective product-page mapping, and an "AI shopping ready" check of partner catalogs.
+Automatic return labels, partner email reminders for late orders, Brand plan pricing for the supplier side, Collective product-page mapping, and an "AI shopping ready" check of partner catalogs.

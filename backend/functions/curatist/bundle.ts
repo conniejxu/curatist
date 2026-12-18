@@ -74,6 +74,7 @@ export function parseOrder(order: any, vendorMap: Record<string, string> = {}, k
   seenVendors?: Map<string, Set<string>>): OrderLine[] {
   const tags: string[] = Array.isArray(order.tags) ? order.tags : String(order.tags ?? "").split(",").map((t) => t.trim());
   if (!tags.includes("Shopify Collective")) return [];
+  if (isSupplierOrder(order)) return []; // an order a retailer placed with this store: handled by parseSupplierOrder
 
   let sups = suppliersOf(order);
   if (!sups.length) {
@@ -203,6 +204,15 @@ export type Card = {
   flags: string[];
 };
 
+// One formula for the grade, used for the retailer's partner scorecards and for the supplier's own view,
+// so a supplier sees exactly the grade a retailer sees. Needs 3 orders.
+export function gradeOf(orders: number, onTimePct: number | null, cancelPct: number, refundPct: number, lateRatePct: number) {
+  if (orders < 3) return { score: null as number | null, grade: "New" };
+  const ot = onTimePct ?? 100;
+  const score = Math.round(ot * 0.5 + (100 - Math.min(cancelPct * 5, 100)) * 0.2 + (100 - Math.min(refundPct * 4, 100)) * 0.15 + (100 - Math.min(lateRatePct * 5, 100)) * 0.15);
+  return { score: score as number | null, grade: score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : "D" };
+}
+
 export function scorecards(lines: any[], partners: any[], returns: any[], settings: any, now: number): Card[] {
   const fast = Number(settings.fast_ship_days ?? 3);
   const tierDefault = (t: string) => (t === "valued" ? Number(settings.valued_margin ?? 25) : Number(settings.standard_margin ?? 30));
@@ -237,13 +247,7 @@ export function scorecards(lines: any[], partners: any[], returns: any[], settin
     const cancelPct = L.length ? (L.filter((l) => l.cancelled_at).length / L.length) * 100 : 0;
     const refundPct = live.length ? (live.filter((l) => Number(l.refunded) > 0).length / live.length) * 100 : 0;
 
-    let score: number | null = null, grade = "New";
-    if (L.length >= 3) {
-      const ot = onTime ?? 100;
-      const lateRate = live.length ? (lateOpen / live.length) * 100 : 0;
-      score = Math.round(ot * 0.5 + (100 - Math.min(cancelPct * 5, 100)) * 0.2 + (100 - Math.min(refundPct * 4, 100)) * 0.15 + (100 - Math.min(lateRate * 5, 100)) * 0.15);
-      grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : "D";
-    }
+    const { score, grade } = gradeOf(L.length, onTime, cancelPct, refundPct, live.length ? (lateOpen / live.length) * 100 : 0);
 
     const flags: string[] = [];
     if (lateOpen) flags.push(`${lateOpen} order${lateOpen > 1 ? "s" : ""} not shipped after ${fast} days`);
@@ -586,6 +590,212 @@ export function collectiveChargesByOrder(txns: { type: string; amount: unknown; 
   }
   return out;
 }
+
+// ===== Supplier side (Dec 18, 2026): how your retailers see you =====
+// When a retailer sells your product, Collective creates an order in YOUR store tagged "Shopify Collective" plus the
+// retailer's name, with the retailer's order number in the order's custom attributes, created by the Collective channel.
+// A retailer's own order instead carries "<Supplier> orders" and "<Supplier> shipping cost to this zone" attributes and
+// fulfillment orders assigned to a location named after the supplier.
+
+const orderTags = (order: any): string[] =>
+  Array.isArray(order.tags) ? order.tags.map(String) : String(order.tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+const attrsOf = (order: any): { key: string; value: string }[] =>
+  (order.customAttributes ?? []).map((a: any) => ({ key: String(a.key ?? ""), value: String(a.value ?? "") })).filter((a: any) => !a.key.startsWith("_"));
+
+export function isSupplierOrder(order: any): boolean {
+  if (!orderTags(order).includes("Shopify Collective")) return false;
+  if (/collective/i.test(String(order.app?.name ?? ""))) return true;
+  if (order.app?.name) return false; // Online Store, Draft Orders, POS, another app: the retailer's own sale
+  // No channel name: stay with the retailer reading (as before Dec 18) unless the order clearly isn't one. A retailer order
+  // has a supplier shipping attribute, a "<Supplier> orders" attribute naming one of its tags, or a supplier-named location.
+  const attrs = attrsOf(order);
+  if (attrs.some((a) => / shipping cost to this zone$/.test(a.key))) return false;
+  const tags = orderTags(order).filter((t) => t !== "Shopify Collective");
+  if (!tags.length) return false;
+  if (attrs.some((a) => tags.some((t) => a.key === `${t} orders`))) return false;
+  if ((order.fulfillmentOrders?.nodes ?? []).some((fo: any) => tags.includes(String(fo.assignedLocation?.name ?? "")))) return false;
+  return attrs.some((a) => /order/i.test(a.key));
+}
+
+// Which retailer an order in the supplier's store came from, and that retailer's order number.
+export function retailerOf(order: any): { retailer: string | null; retailerOrder: string | null } {
+  const tags = orderTags(order).filter((t) => t !== "Shopify Collective");
+  const attr = attrsOf(order).find((a) => /order/i.test(a.key)) ?? null;
+  const prefix = attr ? attr.key.replace(/\s*(order(s)?|order number|order no\.?|order #)\s*$/i, "").trim() : "";
+  let retailer: string | null = null;
+  if (prefix) retailer = tags.find((t) => brandKey(t) === brandKey(prefix)) ?? null;
+  if (!retailer && tags.length === 1) retailer = tags[0];
+  if (!retailer && prefix && !/^(retailer|shopify|collective)$/i.test(prefix)) retailer = prefix;
+  return { retailer, retailerOrder: attr?.value?.trim() || null };
+}
+
+export type SupplierOrder = {
+  order_id: string; order_name: string; retailer: string; retailer_order: string | null;
+  created_at: string; fulfilled_at: string | null; cancelled_at: string | null;
+  units: number; sales: number; refunded: number; fulfillment_status: string;
+};
+
+export function parseSupplierOrder(order: any): SupplierOrder | null {
+  if (!isSupplierOrder(order)) return null;
+  const { retailer, retailerOrder } = retailerOf(order);
+  let units = 0, sales = 0, refunded = 0;
+  for (const li of order.lineItems?.nodes ?? []) {
+    const disc = (li.discountAllocations ?? []).reduce((a: number, d: any) => a + money(d.allocatedAmountSet?.shopMoney?.amount), 0);
+    units += Number(li.quantity ?? 0);
+    sales += money(li.originalTotalSet?.shopMoney?.amount) - disc;
+  }
+  for (const r of order.refunds ?? []) for (const n of r.refundLineItems?.nodes ?? []) refunded += money(n.subtotalSet?.shopMoney?.amount);
+  const shipped = (order.fulfillments ?? []).filter((f: any) => !f.status || ["SUCCESS", "success"].includes(f.status)).map((f: any) => String(f.createdAt)).sort()[0] ?? null;
+  return {
+    order_id: order.id, order_name: order.name, retailer: retailer ?? "Unknown retailer", retailer_order: retailerOrder,
+    created_at: order.createdAt, fulfilled_at: shipped, cancelled_at: order.cancelledAt ?? null,
+    units, sales: round(sales), refunded: round(refunded), fulfillment_status: order.displayFulfillmentStatus ?? "",
+  };
+}
+
+// Order numbers are written with or without "#" on either side; compare digits and letters only.
+export const orderKey = (s: unknown) => String(s ?? "").replace(/[^0-9a-z]/gi, "").toLowerCase();
+
+// Proof that a supplier store really is a retailer's partner: the retailer's line says "supplier order 2716" for
+// its order #1126, and the supplier's order #2716 says "retailer order 1126", placed within 3 days of each other.
+// Store names alone can be copied; these pairs can't be guessed.
+export function linkMatches(mine: SupplierOrder[], theirLines: any[]): number {
+  const byName = new Map(mine.map((o) => [orderKey(o.order_name), o]));
+  let n = 0;
+  for (const l of theirLines) {
+    const o = byName.get(orderKey(l.supplier_order));
+    if (!o || !o.retailer_order) continue;
+    if (orderKey(o.retailer_order) !== orderKey(l.order_name)) continue;
+    if (Math.abs(Date.parse(o.created_at) - Date.parse(l.created_at)) > 3 * 864e5) continue;
+    n++;
+  }
+  return n;
+}
+export const linkVerified = (matches: number, theirLineCount: number) => matches >= 2 || (matches >= 1 && theirLineCount <= 1);
+
+export type RetailerCard = {
+  retailer: string;
+  orders: number; units: number; sales: number;
+  avg_ship_days: number | null; on_time_pct: number | null;
+  late_open: number; late_orders: string[];   // your order numbers past the window, oldest first
+  slow_shipped: number;                       // shipped, but after the window
+  cancelled: number; cancel_pct: number; refunded_orders: number; refund_pct: number;
+  grade: string; score: number | null;
+  on_time_recent: number | null;              // last 30 days
+  on_time_before: number | null;              // the 30 days before that
+  fast_ship_days: number;
+  last_order: string | null;
+};
+
+// Your own orders from each retailer, graded with the same formula and ship window the retailer's app uses.
+export function retailerCards(orders: SupplierOrder[], now: number, windows: Record<string, number> = {}, fallback = 3): RetailerCard[] {
+  const groups = new Map<string, SupplierOrder[]>();
+  for (const o of orders) { if (!groups.has(o.retailer)) groups.set(o.retailer, []); groups.get(o.retailer)!.push(o); }
+  const cards: RetailerCard[] = [];
+  for (const [retailer, all] of groups) {
+    const fast = windows[brandKey(retailer)] ?? fallback;
+    const live = all.filter((o) => !o.cancelled_at);
+    const shipDays = (o: SupplierOrder) => (Date.parse(o.fulfilled_at!) - Date.parse(o.created_at)) / 864e5;
+    const shipped = live.filter((o) => o.fulfilled_at && shipDays(o) >= 0);
+    const days = shipped.map(shipDays);
+    const onTimeOf = (list: SupplierOrder[]) => list.length ? Math.round((list.filter((o) => shipDays(o) <= fast).length / list.length) * 100) : null;
+    const late = live.filter((o) => !o.fulfilled_at && (now - Date.parse(o.created_at)) / 864e5 > fast)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const cancelled = all.length - live.length;
+    const refundedOrders = live.filter((o) => o.refunded > 0).length;
+    const cancelPct = all.length ? (cancelled / all.length) * 100 : 0;
+    const refundPct = live.length ? (refundedOrders / live.length) * 100 : 0;
+    const onTime = onTimeOf(shipped);
+    const { score, grade } = gradeOf(all.length, onTime, cancelPct, refundPct, live.length ? (late.length / live.length) * 100 : 0);
+    const age = (o: SupplierOrder) => (now - Date.parse(o.created_at)) / 864e5;
+    cards.push({
+      retailer, orders: live.length, units: live.reduce((a, o) => a + o.units, 0), sales: round(live.reduce((a, o) => a + o.sales, 0)),
+      avg_ship_days: days.length ? round(days.reduce((a, b) => a + b, 0) / days.length) : null, on_time_pct: onTime,
+      late_open: late.length, late_orders: late.map((o) => o.order_name), slow_shipped: shipped.filter((o) => shipDays(o) > fast).length,
+      cancelled, cancel_pct: Math.round(cancelPct), refunded_orders: refundedOrders, refund_pct: Math.round(refundPct), grade, score,
+      on_time_recent: onTimeOf(shipped.filter((o) => age(o) <= 30)), on_time_before: onTimeOf(shipped.filter((o) => age(o) > 30 && age(o) <= 60)),
+      fast_ship_days: fast, last_order: all.map((o) => o.created_at).sort().pop() ?? null,
+    });
+  }
+  return cards.sort((a, b) => b.sales - a.sales);
+}
+
+// What a retailer who chose to share lets its partner see. Their profit, tiers, notes, contacts, and customers stay private.
+export type SharedView = {
+  grade: string; score: number | null; status: string;
+  on_time_pct: number | null; avg_ship_days: number | null; late_open: number; cancel_pct: number; refund_pct: number;
+  orders: number; units: number;
+  margin_pct: number | null; target_margin: number | null; fast_ship_days: number;
+  flags: string[];
+  alerts: { kind: string; title: string; detail: string; since: string }[];
+};
+const SHARED_ALERTS = new Set(["late", "dispute", "refunds", "cost_up", "below_floor", "ship_loss", "removed"]);
+export function sharedView(card: Card, alerts: any[], settings: any): SharedView {
+  return {
+    grade: card.grade, score: card.score, status: card.status,
+    on_time_pct: card.on_time_pct, avg_ship_days: card.avg_ship_days, late_open: card.late_open,
+    cancel_pct: card.cancel_pct, refund_pct: card.refund_pct, orders: card.orders, units: card.units,
+    margin_pct: card.margin_pct, target_margin: card.agreed_margin, fast_ship_days: Number(settings?.fast_ship_days ?? 3),
+    flags: card.flags.filter((f) => !/losing money|return address/i.test(f)),
+    alerts: alerts.filter((a) => SHARED_ALERTS.has(a.kind) && !a.resolved_at && !a.dismissed_at)
+      .map((a) => ({ kind: a.kind, title: String(a.title ?? ""), detail: String(a.detail ?? ""), since: String(a.created_at ?? "") })).slice(0, 20),
+  };
+}
+
+export type Standing = "strong" | "watch" | "at_risk" | "new";
+export function standingOf(own: RetailerCard | null, shared: SharedView | null): Standing {
+  const grade = shared?.grade && shared.grade !== "New" ? shared.grade : own?.grade ?? "New";
+  const late = Math.max(own?.late_open ?? 0, shared?.late_open ?? 0);
+  if (shared && shared.status !== "active") return "at_risk";
+  if (grade === "C" || grade === "D" || late >= 2) return "at_risk";
+  if (shared?.alerts.some((a) => a.kind === "dispute" || a.kind === "removed")) return "at_risk";
+  if (grade === "New") return late ? "watch" : "new";
+  if (grade === "B" || late || (shared && (shared.flags.length || shared.alerts.length))) return "watch";
+  return "strong";
+}
+
+// The few changes that would lift your standing with this retailer most, biggest first.
+export function improvementTips(own: RetailerCard | null, shared: SharedView | null): string[] {
+  const tips: { w: number; t: string }[] = [];
+  const name = own?.retailer ?? "this retailer";
+  const fast = shared?.fast_ship_days ?? own?.fast_ship_days ?? 3;
+  const dd = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
+  if (shared && shared.status === "paused") tips.push({ w: 100, t: `${name} paused your products. Reach out to ask what would bring you back.` });
+  if (shared && shared.status === "ended") tips.push({ w: 100, t: `${name} marked your partnership as ended.` });
+  if (own?.late_open) tips.push({ w: 90, t: `Ship ${own.late_orders.slice(0, 4).join(", ")}${own.late_orders.length > 4 ? ` and ${own.late_orders.length - 4} more` : ""} now. ${own.late_open === 1 ? "It's" : "They're"} past ${name}'s ${fast}-day shipping window, and ${name} gets an alert for each one.` });
+  const disputes = shared?.alerts.filter((a) => a.kind === "dispute") ?? [];
+  if (disputes.length) tips.push({ w: 85, t: `A customer opened a chargeback on ${name}'s order ${disputes.map((a) => a.title.replace(/^Chargeback on\s*/i, "")).join(", ")}. Send ${name} tracking and proof of delivery so they can respond.` });
+  if (own && own.on_time_pct != null && own.on_time_pct < 90 && own.slow_shipped) {
+    const lift = own.score != null ? gradeOf(own.orders + own.cancelled, 100, own.cancel_pct, own.refund_pct, own.orders ? (own.late_open / own.orders) * 100 : 0) : null;
+    tips.push({ w: 80, t: `${own.slow_shipped} of your shipped orders took longer than ${dd(fast)}. Shipping every order within ${dd(fast)} would ${lift && lift.grade !== own.grade ? `lift your grade from ${own.grade} to ${lift.grade}` : "raise your on-time rate, the biggest part of your grade"}.` });
+  }
+  const removed = shared?.alerts.filter((a) => a.kind === "removed").length ?? 0;
+  if (removed) tips.push({ w: 75, t: `Some of your products went off sale at ${name}. That usually means a product was archived, ran out, or lost its Collective connection. Check your Collective product list.` });
+  if (own && own.cancelled >= 2 && own.cancel_pct >= 5) tips.push({ w: 70, t: `${own.cancelled} orders from ${name} were cancelled (${own.cancel_pct}%). Keep stock counts current so retailers can't sell what you don't have.` });
+  if (own && own.refunded_orders >= 2 && own.refund_pct >= 10) tips.push({ w: 60, t: `${own.refund_pct}% of orders from ${name} had a refund. Clear sizing, photos, and descriptions cut returns.` });
+  if (shared && shared.margin_pct != null && shared.target_margin != null && shared.margin_pct < shared.target_margin - 1) {
+    tips.push({ w: 55, t: `${name} makes ${Math.round(shared.margin_pct)}% on your products against a ${Math.round(shared.target_margin)}% target. A lower wholesale price or a higher suggested retail price closes the gap.` });
+  }
+  const costUp = shared?.alerts.filter((a) => a.kind === "cost_up" || a.kind === "below_floor").length ?? 0;
+  if (costUp) tips.push({ w: 50, t: `${name} has open alerts about your prices cutting into their margin. Give retailers notice before you raise wholesale prices.` });
+  const shipLoss = shared?.alerts.filter((a) => a.kind === "ship_loss").length ?? 0;
+  if (shipLoss) tips.push({ w: 45, t: `On some of your products, your shipping charge leaves ${name} losing money. A lower shipping rate or a free shipping threshold fixes it.` });
+  if (own && own.on_time_recent != null && own.on_time_before != null && own.on_time_recent < own.on_time_before - 10) {
+    tips.push({ w: 40, t: `Your on-time rate for ${name} slipped from ${own.on_time_before}% to ${own.on_time_recent}% this month.` });
+  }
+  return tips.sort((a, b) => b.w - a.w).map((x) => x.t).slice(0, 4);
+}
+
+// Typical supplier across stores that share, so a supplier can see where it stands. Only shown with 5 or more graded partners.
+export function benchmark(cards: Card[]) {
+  const graded = cards.filter((c) => c.score != null && c.orders >= 3);
+  if (graded.length < 5) return null;
+  const med = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const ship = graded.map((c) => c.avg_ship_days).filter((x): x is number => x != null);
+  const ot = graded.map((c) => c.on_time_pct).filter((x): x is number => x != null);
+  return { partners: graded.length, avg_ship_days: ship.length ? round(med(ship)) : null, on_time_pct: ot.length ? Math.round(med(ot)) : null,
+    cancel_pct: Math.round(med(graded.map((c) => c.cancel_pct))), refund_pct: Math.round(med(graded.map((c) => c.refund_pct))) };
+}
 // ===== end logic.ts =====
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
@@ -731,6 +941,7 @@ async function gql(shop: string, token: string, query: string, variables: Record
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
+  app { name }
   disputes { status }
   customAttributes { key value }
   lineItems(first: 50) { nodes {
@@ -923,7 +1134,19 @@ async function refreshAlerts(shop: string) {
   for (let i = 0; i < toReopen.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: null, dismissed_at: null }).eq("shop", shop).in("key", toReopen.slice(i, i + 200));
 }
 
+// An order a retailer placed with this store through Collective (this store is the supplier).
+async function saveSupplierOrder(shop: string, order: any) {
+  const o = parseSupplierOrder(order);
+  if (!o) return false;
+  const { error } = await db.from("curatist_supplier_orders").upsert({ shop, ...o, updated_at: new Date().toISOString() }, { onConflict: "shop,order_id" });
+  if (error) throw error;
+  // Before Dec 18 such an order could be read as a retailer order with the retailer as a "partner". Clear any of those.
+  await db.from("curatist_order_lines").delete().eq("shop", shop).eq("order_id", o.order_id);
+  return true;
+}
+
 async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
+  if (isSupplierOrder(order)) { await saveSupplierOrder(shop, order); return 0; }
   const lines: OrderLine[] = parseOrder(order, vend.map, vend.names, seen);
   if (!lines.length) return 0;
   const rows = lines.map((l) => ({ shop, ...l, updated_at: new Date().toISOString() }));
@@ -955,11 +1178,101 @@ async function sync(shop: string, token: string, days = 60) {
   } while (after && pages < 150);
   let matched = 0;
   try { matched = await matchPayouts(shop, token, days); } catch (e) { console.error("payouts", e); }
+  let retailers = 0;
+  try { retailers = await linkRetailers(shop); } catch (e) { console.error("links", e); }
   let catalog = { brands: 0, added: 0 };
   try { catalog = await readCollectiveCatalog(shop, token, seen); } catch (e) { console.error("collective catalog", e); }
   try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
-  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched };
+  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched, linked_retailers: retailers };
+}
+
+// ---------- supplier side: link to retailers that also use The Collectivist ----------
+// A retailer's partner line names this store's order number, and this store's order names the retailer's order number.
+// When both agree (see linkMatches), the stores are linked. Nothing is shown to the supplier unless the retailer shares.
+async function linkRetailers(shop: string) {
+  const since = new Date(Date.now() - 120 * 864e5).toISOString();
+  const { data: mineRows } = await db.from("curatist_supplier_orders").select("*").eq("shop", shop).gte("created_at", since).limit(5000);
+  const mine = (mineRows ?? []) as SupplierOrder[];
+  if (!mine.length) return 0;
+  const keys = [...new Set(mine.flatMap((o) => [o.order_name, o.order_name.replace(/^#/, "")]))];
+  const found: any[] = [];
+  for (let i = 0; i < keys.length; i += 150) {
+    const { data } = await db.from("curatist_order_lines").select("shop,order_id,order_name,partner,supplier_order,created_at")
+      .in("supplier_order", keys.slice(i, i + 150)).neq("shop", shop).limit(5000);
+    found.push(...(data ?? []));
+  }
+  const groups = new Map<string, any[]>();
+  for (const l of found) { const k = l.shop + "\u0000" + l.partner; if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(l); }
+  const best = new Map<string, { partner: string; matches: number; lines: any[] }>();
+  for (const [k, lines] of groups) {
+    const [retailerShop, partner] = k.split("\u0000");
+    const matches = linkMatches(mine, lines);
+    if (matches > (best.get(retailerShop)?.matches ?? 0)) best.set(retailerShop, { partner, matches, lines });
+  }
+  let linked = 0;
+  for (const [retailerShop, b] of best) {
+    const { count } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", retailerShop).eq("partner", b.partner);
+    if (!linkVerified(b.matches, count ?? 0)) continue;
+    // Name the retailer the way this store's own orders do, so the two views line up.
+    const names = new Map<string, number>();
+    const theirOrders = new Set(b.lines.map((l) => l.order_name.replace(/^#/, "")));
+    for (const o of mine) if (o.retailer_order && theirOrders.has(o.retailer_order.replace(/^#/, ""))) names.set(o.retailer, (names.get(o.retailer) ?? 0) + 1);
+    const retailerName = [...names.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] ?? (await loadShop(retailerShop))?.name ?? retailerShop;
+    await db.from("curatist_links").upsert({ supplier_shop: shop, retailer_shop: retailerShop, partner: b.partner, retailer_name: retailerName,
+      matches: b.matches, verified_at: new Date().toISOString(), updated_at: new Date().toISOString() }, { onConflict: "supplier_shop,retailer_shop" });
+    linked++;
+  }
+  return linked;
+}
+
+// The supplier's "Retailers" view: its own orders from each retailer, plus what each linked retailer that shares sees.
+async function retailersView(shop: string, days: number) {
+  const now = Date.now();
+  const since = new Date(now - days * 864e5).toISOString();
+  const { data: mineRows } = await db.from("curatist_supplier_orders").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+  const mine = (mineRows ?? []).map((o: any) => ({ ...o, sales: Number(o.sales), refunded: Number(o.refunded) })) as SupplierOrder[];
+  const { data: links } = await db.from("curatist_links").select("*").eq("supplier_shop", shop).not("verified_at", "is", null);
+  const shared = new Map<string, any>();
+  const linkedNames = new Map<string, string>();
+  const windows: Record<string, number> = {};
+  for (const link of links ?? []) {
+    const key = brandKey(link.retailer_name ?? "");
+    linkedNames.set(key, link.retailer_name);
+    const { data: r } = await db.from("curatist_shops").select("name,uninstalled_at").eq("shop", link.retailer_shop).maybeSingle();
+    if (!r || r.uninstalled_at) { linkedNames.delete(key); continue; }
+    const { data: st } = await db.from("curatist_settings").select("*").eq("shop", link.retailer_shop).maybeSingle();
+    if (!st?.share_scorecards) continue;
+    windows[key] = Number(st.fast_ship_days ?? 3);
+    const { data: lines } = await db.from("curatist_order_lines").select("*").eq("shop", link.retailer_shop).eq("partner", link.partner).gte("created_at", since).limit(5000);
+    const { data: partner } = await db.from("curatist_partners").select("*").eq("shop", link.retailer_shop).eq("name", link.partner).maybeSingle();
+    const { data: al } = await db.from("curatist_alerts").select("kind,title,detail,created_at,resolved_at,dismissed_at")
+      .eq("shop", link.retailer_shop).eq("partner", link.partner).is("resolved_at", null).is("dismissed_at", null).limit(100);
+    const card = scorecards(lines ?? [], partner ? [partner] : [{ name: link.partner }], [], st, now).find((c) => c.partner === link.partner);
+    if (card) shared.set(key, sharedView(card, al ?? [], st));
+  }
+  const own = retailerCards(mine, now, windows);
+  const keys = new Set([...own.map((c) => brandKey(c.retailer)), ...shared.keys()]);
+  const rows = [...keys].map((key) => {
+    const o = own.find((c) => brandKey(c.retailer) === key) ?? null;
+    const v = shared.get(key) ?? null;
+    return { retailer: o?.retailer ?? linkedNames.get(key) ?? key, own: o, shared: v,
+      link: v ? "shared" : linkedNames.has(key) ? "private" : "unlinked", standing: standingOf(o, v), tips: improvementTips(o, v) };
+  });
+  const rank: Record<string, number> = { at_risk: 0, watch: 1, new: 2, strong: 3 };
+  rows.sort((a, b) => rank[a.standing] - rank[b.standing] || (b.own?.sales ?? 0) - (a.own?.sales ?? 0));
+  // Typical supplier, across retailers that share, never naming anyone.
+  let bench = null;
+  const { data: sharers } = await db.from("curatist_settings").select("shop,fast_ship_days").eq("share_scorecards", true).limit(200);
+  if ((sharers ?? []).length) {
+    const all: any[] = [];
+    for (const sh of sharers ?? []) {
+      const { data: l } = await db.from("curatist_order_lines").select("*").eq("shop", sh.shop).gte("created_at", since).limit(5000);
+      all.push(...scorecards(l ?? [], [], [], sh, now).filter((c) => c.orders));
+    }
+    bench = benchmark(all);
+  }
+  return { days, retailers: rows, benchmark: bench, linked: (links ?? []).length };
 }
 
 async function currentPlan(shop: string, token: string, app: App) {
@@ -1121,22 +1434,33 @@ Deno.serve(async (req) => {
         const p = planFor(cur.plan);
         const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
+        const { count: supplierOrders } = await db.from("curatist_supplier_orders").select("order_id", { count: "exact", head: true }).eq("shop", shop);
         const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
         let alertQ = db.from("curatist_alerts").select("id", { count: "exact", head: true }).eq("shop", shop).is("resolved_at", null).is("dismissed_at", null);
         if (!p.features) alertQ = alertQ.eq("kind", "late");
         const { count: openAlerts } = await alertQ;
         // Refresh in the background when the last read is over 12 hours old, so alerts are current when you open the app.
-        const stale = (lines ?? 0) > 0 && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
+        const stale = ((lines ?? 0) > 0 || (supplierOrders ?? 0) > 0) && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
         if (stale) {
           const job = sync(shop, token, 30).catch((e) => console.error("auto sync", e));
           (globalThis as any).EdgeRuntime?.waitUntil?.(job);
         }
         return json({ shop, name: s!.name, plan: cur, private: app.private, features: p.features,
           order_cap: Number.isFinite(p.orders) ? p.orders : null, orders_30d: await ordersLast30(),
-          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0,
+          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0, supplier_orders: supplierOrders ?? 0,
           new_applications: newApps ?? 0, open_alerts: openAlerts ?? 0 });
       }
       case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
+
+      // Supplier side. Free on every plan for now (pricing for the supplier side not decided).
+      case "retailers": {
+        const days = Math.min(Math.max(Number(body.days) || 90, 30), 365);
+        return json(await retailersView(shop, days));
+      }
+      case "share_scorecards": {
+        await db.from("curatist_settings").update({ share_scorecards: !!body.value, share_decided_at: new Date().toISOString() }).eq("shop", shop);
+        return json({ ok: true });
+      }
 
       case "scorecards": {
         const days = Math.min(Math.max(Number(body.days) || 90, 7), 365);
