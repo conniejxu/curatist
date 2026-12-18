@@ -238,7 +238,8 @@ function retailerCard(r) {
       <span>Orders</span><span>${o.orders} · ${o.units} units · ${$m(o.sales)}</span>
       <span>You ship in</span><span>${o.avg_ship_days == null ? '–' : o.avg_ship_days.toFixed(1) + ' days'} · ${pct(o.on_time_pct)} within ${o.fast_ship_days} days</span>
       <span>Running late</span><span${o.late_open ? ' class="neg"' : ''}>${o.late_open ? esc(o.late_orders.join(', ')) : 'None'}</span>
-      <span>Cancelled, refunded</span><span>${o.cancel_pct}% · ${o.refund_pct}%</span>
+      <span>Cancelled</span><span>${o.cancel_pct}%</span>
+      <span>Refunded</span><span>${o.refund_pct}%</span>
     </div>` : `<p class="meta" style="margin-top:8px">No orders from ${esc(r.retailer)} in this period.</p>`}
     ${v ? `<div class="sees"><h3>What ${esc(r.retailer)} sees</h3><div class="kv" style="margin-bottom:0">
       <span>Your grade there</span><span>${esc(v.grade)}${v.score != null ? ` <span class="meta">(${v.score})</span>` : ''}${v.status !== 'active' ? ` · <span class="neg">${esc(v.status)}</span>` : ''}</span>
