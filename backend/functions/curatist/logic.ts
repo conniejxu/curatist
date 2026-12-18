@@ -604,15 +604,33 @@ export function isSupplierOrder(order: any): boolean {
 }
 
 // Which retailer an order in the supplier's store came from, and that retailer's order number.
+// Real shape (Elise Galleria #2713, Dec 18 2026): the admin shows "Order ID: Fur Elise Pets - #1125" (the order's
+// source identifier), the channel is "Shopify Collective (automatic payment)", and the tags are the retailer's name,
+// "Shopify Collective", and sometimes other apps' tags ("Simple Bundles - Bundle Order").
 export function retailerOf(order: any): { retailer: string | null; retailerOrder: string | null } {
   const tags = orderTags(order).filter((t) => t !== "Shopify Collective");
-  const attr = attrsOf(order).find((a) => /order/i.test(a.key)) ?? null;
-  const prefix = attr ? attr.key.replace(/\s*(order(s)?|order number|order no\.?|order #)\s*$/i, "").trim() : "";
+  const attrs = attrsOf(order);
+  let prefix = "", number: string | null = null;
+  // "<Retailer> - #1125" in the source identifier, PO number, or an attribute value.
+  for (const v of [order.sourceIdentifier, order.poNumber, ...attrs.map((a) => a.value)]) {
+    const m = String(v ?? "").trim().match(/^(.+?)\s+-\s+(#?[A-Za-z0-9-]+)$/);
+    if (m) { prefix = m[1].trim(); number = m[2]; break; }
+  }
+  if (!number) {
+    // "<Retailer> order" / "Retailer order number" attribute.
+    const attr = attrs.find((a) => /order/i.test(a.key));
+    if (attr) {
+      number = attr.value.trim() || null;
+      prefix = attr.key.replace(/\s*(order(s)?|order number|order no\.?|order #|order id)\s*$/i, "").trim();
+    }
+  }
   let retailer: string | null = null;
   if (prefix) retailer = tags.find((t) => brandKey(t) === brandKey(prefix)) ?? null;
   if (!retailer && tags.length === 1) retailer = tags[0];
-  if (!retailer && prefix && !/^(retailer|shopify|collective)$/i.test(prefix)) retailer = prefix;
-  return { retailer, retailerOrder: attr?.value?.trim() || null };
+  if (!retailer && prefix && !/^(retailer|shopify|collective|order)$/i.test(prefix)) retailer = prefix;
+  // Other apps add their own tags ("Simple Bundles - Bundle Order"); the retailer is the tag that isn't one of those.
+  if (!retailer) { const plain = tags.filter((t) => !/ - |bundle|subscription|wholesale/i.test(t)); if (plain.length === 1) retailer = plain[0]; }
+  return { retailer, retailerOrder: number };
 }
 
 export type SupplierOrder = {
@@ -757,7 +775,7 @@ export function improvementTips(own: RetailerCard | null, shared: SharedView | n
   }
   const removed = shared?.alerts.filter((a) => a.kind === "removed").length ?? 0;
   if (removed) tips.push({ w: 75, t: `Some of your products went off sale at ${name}. That usually means a product was archived, ran out, or lost its Collective connection. Check your Collective product list.` });
-  if (own && own.cancelled >= 2 && own.cancel_pct >= 5) tips.push({ w: 70, t: `${own.cancelled} orders from ${name} were cancelled (${own.cancel_pct}%). Keep stock counts current so retailers can't sell what you don't have.` });
+  if (own && own.cancelled >= 2 && own.cancel_pct >= 5) tips.push({ w: 70, t: `${own.cancelled} orders from ${name} were cancelled (${own.cancel_pct}%). Cancellations lower your grade. If stock ran out, keeping counts current stops retailers selling what you don't have.` });
   if (own && own.refunded_orders >= 2 && own.refund_pct >= 10) tips.push({ w: 60, t: `${own.refund_pct}% of orders from ${name} had a refund. Clear sizing, photos, and descriptions cut returns.` });
   if (shared && shared.margin_pct != null && shared.target_margin != null && shared.margin_pct < shared.target_margin - 1) {
     tips.push({ w: 55, t: `${name} makes ${Math.round(shared.margin_pct)}% on your products against a ${Math.round(shared.target_margin)}% target. A lower wholesale price or a higher suggested retail price closes the gap.` });

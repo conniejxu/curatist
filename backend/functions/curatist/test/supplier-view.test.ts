@@ -38,6 +38,15 @@ assert.equal(isSupplierOrder({ ...supplierOrder, app: null }), true);
 assert.equal(isSupplierOrder({ ...retailerOrder, app: null }), false);
 assert.equal(isSupplierOrder({ ...retailerOrder, app: null, customAttributes: [] }), false, "attributes not written yet");
 
+// The real shape from Elise Galleria #2713 (Dec 18, 2026): number in the source identifier, extra app tag.
+const real2713 = { id: "gid://shopify/Order/S2713", name: "2713", createdAt: daysAgo(2), cancelledAt: null,
+  tags: ["Fur Elise Pets", "Shopify Collective", "Simple Bundles - Bundle Order"], app: { name: "Shopify Collective (automatic payment)" },
+  sourceIdentifier: "Fur Elise Pets - #1125", customAttributes: [], lineItems: { nodes: [li(1, "22.40")] }, fulfillments: [], refunds: [] };
+assert.equal(isSupplierOrder(real2713), true);
+assert.deepEqual(retailerOf(real2713), { retailer: "Fur Elise Pets", retailerOrder: "#1125" });
+assert.deepEqual(retailerOf({ ...real2713, sourceIdentifier: null }), { retailer: "Fur Elise Pets", retailerOrder: null }, "app tags are skipped");
+assert.equal(linkMatches([parseSupplierOrder(real2713)!], [{ order_name: "#1125", supplier_order: "2713", created_at: daysAgo(2) }]), 1);
+
 // Other ways the retailer number might be labeled.
 assert.deepEqual(retailerOf({ tags: ["Shopify Collective", "Hollis & Fern"], customAttributes: [{ key: "Retailer order number", value: "88" }] }),
   { retailer: "Hollis & Fern", retailerOrder: "88" });
