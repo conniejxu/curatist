@@ -833,18 +833,27 @@ export function priceForMargin(cost: number, marginPct: number): number {
 }
 
 export type FixVariant = { variant_id: string; title: string; price: number; cost: number; margin_pct: number; new_price: number };
-export type FixProduct = { product_id: string; partner: string; title: string; variants: FixVariant[]; worst_margin: number; max_raise_pct: number };
+export type FixProduct = { product_id: string; partner: string; title: string; variants: FixVariant[]; worst_margin: number; max_raise_pct: number; required: number };
+
+// The margin one partner must give you under the requirement: their own agreed margin if you set one,
+// the Valued tier margin for Valued partners, else the requirement itself.
+export function partnerMargin(req: Requirement, p: { tier?: string | null; margin_pct?: unknown } | null | undefined, st: { valued_margin?: unknown } | null | undefined): number {
+  if (p?.margin_pct != null && p.margin_pct !== "" && Number.isFinite(Number(p.margin_pct))) return Number(p.margin_pct);
+  if (p?.tier === "valued") return st?.valued_margin == null ? 25 : Number(st.valued_margin);
+  return req.margin;
+}
 
 // Active partner products under the requirement, grouped by product (a product is hidden as a whole).
 // exempt: partner names you've let off (per-partner override); their own min margin still warns as before.
-export function underRequirement(items: CatalogItem[], req: Requirement, exempt: Set<string> = new Set()): FixProduct[] {
+export function underRequirement(items: CatalogItem[], req: Requirement, exempt: Set<string> = new Set(), margins: Record<string, number> = {}): FixProduct[] {
   const byProduct = new Map<string, FixProduct>();
   for (const it of items) {
     if (it.status !== "ACTIVE" || exempt.has(it.partner)) continue;
     const m = marginOf(it.price, it.cost);
-    if (m == null || m >= req.margin - 0.05) continue;
-    const newPrice = priceForMargin(it.cost!, req.margin);
-    const p = byProduct.get(it.product_id) ?? { product_id: it.product_id, partner: it.partner, title: it.title.replace(/ \([^)]*\)$/, ""), variants: [], worst_margin: 100, max_raise_pct: 0 };
+    const target = margins[it.partner] ?? req.margin;
+    if (m == null || m >= target - 0.05) continue;
+    const newPrice = priceForMargin(it.cost!, target);
+    const p = byProduct.get(it.product_id) ?? { product_id: it.product_id, partner: it.partner, title: it.title.replace(/ \([^)]*\)$/, ""), variants: [], worst_margin: 100, max_raise_pct: 0, required: target };
     p.variants.push({ variant_id: it.variant_id, title: it.title, price: it.price, cost: it.cost!, margin_pct: Math.round(m * 10) / 10, new_price: newPrice });
     p.worst_margin = Math.min(p.worst_margin, round(m));
     p.max_raise_pct = Math.max(p.max_raise_pct, Math.round(((newPrice - it.price) / it.price) * 100));
@@ -866,7 +875,7 @@ export function requirementEmail(store: string, partner: any, products: FixProdu
   const list = products.slice(0, 15).map((p) => `- ${p.title}: ${Math.round(p.worst_margin)}% today`).join("\n");
   const more = products.length > 15 ? `\n- and ${products.length - 15} more` : "";
   const body = `Hi${first ? " " + first : ""},\n\n` +
-    (started ? `We now ask every partner on Shopify Collective for a ${req.margin}% margin.` : `Starting ${when}, we're asking every partner on Shopify Collective for a ${req.margin}% margin.`) +
+    (started ? `Your margin with us on Shopify Collective now needs to be at least ${req.margin}%.` : `Starting ${when}, your margin with us on Shopify Collective needs to be at least ${req.margin}%.`) +
     ` These products of yours are under it:\n${list}${more}\n\n` +
     `The simplest fix is adding us to a Collective price list with a ${req.margin}% margin. ` +
     (started ? `Until then, we may raise our price on these items or pause them.` : `After ${when}, we may raise our price on any item still under it or pause it.`) +
