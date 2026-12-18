@@ -96,6 +96,24 @@ Not confirmed until the first real run: the exact attribute name Collective uses
 
 Tests: `node --experimental-strip-types backend/functions/curatist/test/supplier-view.test.ts`.
 
+## Dec 18, 2026: margin requirement (Margins tab)
+
+A retailer sets one required margin (for example 30% from January 1, 2027). Shopify Collective doesn't let a retailer change the cost price, so the app enforces it on the retailer's own side:
+
+- **Before the start date:** partners under it are listed with an "Email" button (a prepared note asking them to add you to a Collective price list with that margin). Suppliers see it on their Retailers tab as "Their margin requirement" and as their top tip.
+- **From the start date:** each product still under it gets a new price (whole dollars, the lowest that meets the margin) and two buttons: Raise or Hide (sets the product to Draft). Bulk "Raise N prices" covers products needing 25% or less. Every change is logged with Undo.
+- **Automatic mode (setting):** the daily run does the same without taps, raising up to 25% and hiding the rest. Undone products are left alone after that.
+- **Let them off:** per-partner exemption. Their own minimum still warns as before.
+- Floors: once the requirement is in effect, non-exempt partners are warned at the required margin instead of the general minimum.
+- Needs the optional `write_products` scope, asked in the app ("Allow"). Read-only stores still see everything except the buttons.
+
+Deploy order (nothing below is live yet):
+1. Run `backend/curatist-margin-requirement.sql` in the SQL editor.
+2. Deploy `backend/functions/curatist/bundle.ts` to the curatist function (back up the live code first in ops_function_backups).
+3. Merge this PR (pages).
+4. Add `write_products` as an optional scope on each app version: public via `shopify app deploy` (toml has `optional_scopes`), the two private copies in the Dev Dashboard.
+5. In the app, Margins tab: set 30% starting 2027-01-01.
+
 ## Next round ideas
 
 Automatic return labels, partner email reminders for late orders, Brand plan pricing for the supplier side, Collective product-page mapping, and an "AI shopping ready" check of partner catalogs.

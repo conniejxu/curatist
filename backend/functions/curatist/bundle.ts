@@ -746,10 +746,13 @@ export type SharedView = {
   margin_pct: number | null; target_margin: number | null; fast_ship_days: number;
   flags: string[];
   alerts: { kind: string; title: string; detail: string; since: string }[];
+  requirement: { margin: number; from: string | null; products_under: number; exempt: boolean } | null;
 };
 const SHARED_ALERTS = new Set(["late", "dispute", "refunds", "cost_up", "below_floor", "ship_loss", "removed"]);
-export function sharedView(card: Card, alerts: any[], settings: any): SharedView {
+export function sharedView(card: Card, alerts: any[], settings: any,
+  requirement: { margin: number; from: string | null; products_under: number; exempt: boolean } | null = null): SharedView {
   return {
+    requirement,
     grade: card.grade, score: card.score, status: card.status,
     on_time_pct: card.on_time_pct, avg_ship_days: card.avg_ship_days, late_open: card.late_open,
     cancel_pct: card.cancel_pct, refund_pct: card.refund_pct, orders: card.orders, units: card.units,
@@ -767,8 +770,11 @@ export function standingOf(own: RetailerCard | null, shared: SharedView | null):
   if (shared && shared.status !== "active") return "at_risk";
   if (grade === "C" || grade === "D" || late >= 2) return "at_risk";
   if (shared?.alerts.some((a) => a.kind === "dispute" || a.kind === "removed")) return "at_risk";
-  if (grade === "New") return late ? "watch" : "new";
-  if (grade === "B" || late || (shared && (shared.flags.length || shared.alerts.length))) return "watch";
+  const req = shared?.requirement;
+  const today = new Date().toISOString().slice(0, 10);
+  if (req && !req.exempt && req.products_under && (!req.from || today >= req.from)) return "at_risk";
+  if (grade === "New") return late || (req && !req.exempt && req.products_under) ? "watch" : "new";
+  if (grade === "B" || late || (shared && (shared.flags.length || shared.alerts.length || (req && !req.exempt && req.products_under)))) return "watch";
   return "strong";
 }
 
@@ -780,6 +786,13 @@ export function improvementTips(own: RetailerCard | null, shared: SharedView | n
   const dd = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
   if (shared && shared.status === "paused") tips.push({ w: 100, t: `${name} paused your products. Reach out to ask what would bring you back.` });
   if (shared && shared.status === "ended") tips.push({ w: 100, t: `${name} marked your partnership as ended.` });
+  const rq = shared?.requirement;
+  if (rq && !rq.exempt && rq.products_under) {
+    const started = !rq.from || new Date().toISOString().slice(0, 10) >= rq.from;
+    const when = rq.from ? new Date(rq.from + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }) : "";
+    tips.push({ w: started ? 95 : 88, t: `${name} ${started ? "requires" : `will require from ${when}`} a ${rq.margin}% margin, and ${rq.products_under} of your products ${rq.products_under === 1 ? "is" : "are"} under it. ` +
+      `Add ${name} to a Collective price list with a ${rq.margin}% margin, or ${name} may raise its price or pause ${rq.products_under === 1 ? "it" : "them"}.` });
+  }
   if (own?.late_open) tips.push({ w: 90, t: `Ship ${own.late_orders.slice(0, 4).join(", ")}${own.late_orders.length > 4 ? ` and ${own.late_orders.length - 4} more` : ""} now. ${own.late_open === 1 ? "It's" : "They're"} past ${name}'s ${fast}-day shipping window, and ${name} gets an alert for each one.` });
   const disputes = shared?.alerts.filter((a) => a.kind === "dispute") ?? [];
   if (disputes.length) tips.push({ w: 85, t: `A customer opened a chargeback on ${name}'s order ${disputes.map((a) => a.title.replace(/^Chargeback on\s*/i, "")).join(", ")}. Send ${name} tracking and proof of delivery so they can respond.` });
@@ -813,6 +826,66 @@ export function benchmark(cards: Card[]) {
   const ot = graded.map((c) => c.on_time_pct).filter((x): x is number => x != null);
   return { partners: graded.length, avg_ship_days: ship.length ? round(med(ship)) : null, on_time_pct: ot.length ? Math.round(med(ot)) : null,
     cancel_pct: Math.round(med(graded.map((c) => c.cancel_pct))), refund_pct: Math.round(med(graded.map((c) => c.refund_pct))) };
+}
+
+// ===== Margin requirement (Dec 18, 2026): enforce a partner margin from a set date =====
+// Shopify Collective lets the supplier set your margin (its price list) and never lets you change the cost you pay.
+// What you control as the retailer: your own retail price (price sync off, U.S., since April 2026) and whether the
+// product is active. So enforcement means: tell the partner first, then raise your price to the required margin or
+// hide the product.
+
+export type Requirement = { margin: number; from: string | null }; // from = YYYY-MM-DD, null = not set
+export const requirementOf = (settings: any): Requirement | null =>
+  settings?.required_margin == null || settings.required_margin === "" ? null
+    : { margin: Number(settings.required_margin), from: settings.required_from ? String(settings.required_from).slice(0, 10) : null };
+export const requirementActive = (r: Requirement | null, today: string) => !!r && (!r.from || today >= r.from);
+
+// Lowest price that meets the margin, rounded up to a whole dollar (Fur Elise and Elise Galleria price in whole dollars).
+export function priceForMargin(cost: number, marginPct: number): number {
+  if (!(cost > 0) || marginPct >= 100) return 0;
+  return Math.ceil(cost / (1 - marginPct / 100) - 1e-9);
+}
+
+export type FixVariant = { variant_id: string; title: string; price: number; cost: number; margin_pct: number; new_price: number };
+export type FixProduct = { product_id: string; partner: string; title: string; variants: FixVariant[]; worst_margin: number; max_raise_pct: number };
+
+// Active partner products under the requirement, grouped by product (a product is hidden as a whole).
+// exempt: partner names you've let off (per-partner override); their own min margin still warns as before.
+export function underRequirement(items: CatalogItem[], req: Requirement, exempt: Set<string> = new Set()): FixProduct[] {
+  const byProduct = new Map<string, FixProduct>();
+  for (const it of items) {
+    if (it.status !== "ACTIVE" || exempt.has(it.partner)) continue;
+    const m = marginOf(it.price, it.cost);
+    if (m == null || m >= req.margin - 0.05) continue;
+    const newPrice = priceForMargin(it.cost!, req.margin);
+    const p = byProduct.get(it.product_id) ?? { product_id: it.product_id, partner: it.partner, title: it.title.replace(/ \([^)]*\)$/, ""), variants: [], worst_margin: 100, max_raise_pct: 0 };
+    p.variants.push({ variant_id: it.variant_id, title: it.title, price: it.price, cost: it.cost!, margin_pct: Math.round(m * 10) / 10, new_price: newPrice });
+    p.worst_margin = Math.min(p.worst_margin, round(m));
+    p.max_raise_pct = Math.max(p.max_raise_pct, Math.round(((newPrice - it.price) / it.price) * 100));
+    byProduct.set(it.product_id, p);
+  }
+  return [...byProduct.values()].sort((a, b) => a.worst_margin - b.worst_margin);
+}
+
+// Automatic mode: raise the price when the raise is modest, otherwise hide the product until you or the partner fix it.
+export const autoAction = (p: FixProduct, maxRaisePct = 25): "raise" | "draft" => (p.max_raise_pct <= maxRaisePct ? "raise" : "draft");
+
+const longDate = (d: string) => new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+
+// Notice to a partner before the requirement starts (or once it has), ready for the merchant to send.
+export function requirementEmail(store: string, partner: any, products: FixProduct[], req: Requirement, today: string) {
+  const first = String(partner?.contact_name ?? "").trim().split(/\s+/)[0];
+  const started = requirementActive(req, today);
+  const when = req.from ? longDate(req.from) : "now";
+  const list = products.slice(0, 15).map((p) => `- ${p.title}: ${Math.round(p.worst_margin)}% today`).join("\n");
+  const more = products.length > 15 ? `\n- and ${products.length - 15} more` : "";
+  const body = `Hi${first ? " " + first : ""},\n\n` +
+    (started ? `We now ask every partner on Shopify Collective for a ${req.margin}% margin.` : `Starting ${when}, we're asking every partner on Shopify Collective for a ${req.margin}% margin.`) +
+    ` These products of yours are under it:\n${list}${more}\n\n` +
+    `The simplest fix is adding us to a Collective price list with a ${req.margin}% margin. ` +
+    (started ? `Until then, we may raise our price on these items or pause them.` : `After ${when}, we may raise our price on any item still under it or pause it.`) +
+    `\n\nThank you for working with us!\n${store}`;
+  return { to: partner?.contact_email ?? "", subject: `Our ${req.margin}% partner margin${started ? "" : " from " + when}`, body };
 }
 // ===== end logic.ts =====
 
@@ -1085,11 +1158,18 @@ async function payoutsFor(shop: string, orderIds: string[]): Promise<Record<stri
 
 // ---------- margin watch + alerts ----------
 async function floors(shop: string): Promise<Record<string, number>> {
-  const { data: st } = await db.from("curatist_settings").select("min_margin").eq("shop", shop).maybeSingle();
-  const { data: ps } = await db.from("curatist_partners").select("name,min_margin").eq("shop", shop);
-  const base = st?.min_margin == null ? 20 : Number(st.min_margin);
+  const { data: st } = await db.from("curatist_settings").select("min_margin,required_margin,required_from").eq("shop", shop).maybeSingle();
+  const { data: ps } = await db.from("curatist_partners").select("name,min_margin,requirement_exempt").eq("shop", shop);
+  // Once a margin requirement starts, it is the warning line for every partner you haven't let off.
+  const req = requirementOf(st);
+  const reqOn = requirementActive(req, new Date().toISOString().slice(0, 10));
+  const warn = st?.min_margin == null ? 20 : Number(st.min_margin);
+  const base = reqOn ? Math.max(warn, req!.margin) : warn;
   const out: Record<string, number> = {};
-  for (const p of ps ?? []) out[p.name] = p.min_margin == null ? base : Number(p.min_margin);
+  for (const p of ps ?? []) {
+    const own = p.min_margin == null ? warn : Number(p.min_margin);
+    out[p.name] = reqOn && !p.requirement_exempt ? Math.max(own, req!.margin) : own;
+  }
   return new Proxy(out, { get: (t, k: string) => (k in t ? t[k] : base) });
 }
 
@@ -1112,6 +1192,70 @@ async function watchCatalog(shop: string, items: CatalogItem[]) {
 }
 
 // Insert new alerts once (by key). Alerts already dismissed or resolved stay that way.
+// ---------- margin requirement ----------
+async function requirementState(shop: string) {
+  const { data: st } = await db.from("curatist_settings").select("*").eq("shop", shop).maybeSingle();
+  const req = requirementOf(st);
+  const { data: ps } = await db.from("curatist_partners").select("name,requirement_exempt,contact_email,contact_name").eq("shop", shop);
+  const exempt = new Set((ps ?? []).filter((p: any) => p.requirement_exempt).map((p: any) => p.name as string));
+  const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", shop).eq("status", "ACTIVE").limit(20000);
+  const items: CatalogItem[] = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
+  return { st, req, exempt, partners: ps ?? [], products: req ? underRequirement(items, req, exempt) : [] };
+}
+async function canWriteProducts(shop: string, token: string) {
+  try {
+    const d: any = await gql(shop, token, `{ currentAppInstallation { accessScopes { handle } } }`);
+    return (d.currentAppInstallation.accessScopes ?? []).some((x: any) => x.handle === "write_products");
+  } catch { return false; }
+}
+// Raise a product's under-margin variants to the required price, or set the product to draft. Logged for undo.
+async function applyFix(shop: string, token: string, p: { product_id: string; partner: string; title: string; variants: any[] }, how: "raise" | "draft", byAuto = false) {
+  if (how === "raise") {
+    const d: any = await gql(shop, token, `mutation($p: ID!, $v: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $p, variants: $v) { userErrors { message } } }`,
+      { p: p.product_id, v: p.variants.map((v) => ({ id: v.variant_id, price: v.new_price.toFixed(2) })) });
+    const errs = d.productVariantsBulkUpdate.userErrors ?? [];
+    if (errs.length) throw new Error(errs.map((e: any) => e.message).join("; "));
+    for (const v of p.variants) await db.from("curatist_catalog").update({ price: v.new_price, updated_at: new Date().toISOString() }).eq("shop", shop).eq("variant_id", v.variant_id);
+  } else {
+    const d: any = await gql(shop, token, `mutation($p: ProductUpdateInput!) { productUpdate(product: $p) { userErrors { message } } }`, { p: { id: p.product_id, status: "DRAFT" } });
+    const errs = d.productUpdate.userErrors ?? [];
+    if (errs.length) throw new Error(errs.map((e: any) => e.message).join("; "));
+    await db.from("curatist_catalog").update({ status: "DRAFT", updated_at: new Date().toISOString() }).eq("shop", shop).eq("product_id", p.product_id);
+  }
+  await db.from("curatist_fixes").insert({ shop, product_id: p.product_id, partner: p.partner, title: p.title, action: how, by_auto: byAuto,
+    prices: how === "raise" ? p.variants.map((v) => ({ variant_id: v.variant_id, old_price: v.price, new_price: v.new_price })) : null });
+}
+async function undoFix(shop: string, token: string, id: string) {
+  const { data: f } = await db.from("curatist_fixes").select("*").eq("shop", shop).eq("id", id).is("undone_at", null).maybeSingle();
+  if (!f) throw new Error("That change was already undone.");
+  if (f.action === "raise") {
+    const d: any = await gql(shop, token, `mutation($p: ID!, $v: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $p, variants: $v) { userErrors { message } } }`,
+      { p: f.product_id, v: (f.prices ?? []).map((x: any) => ({ id: x.variant_id, price: Number(x.old_price).toFixed(2) })) });
+    if (d.productVariantsBulkUpdate.userErrors?.length) throw new Error(d.productVariantsBulkUpdate.userErrors.map((e: any) => e.message).join("; "));
+    for (const x of f.prices ?? []) await db.from("curatist_catalog").update({ price: x.old_price }).eq("shop", shop).eq("variant_id", x.variant_id);
+  } else {
+    const d: any = await gql(shop, token, `mutation($p: ProductUpdateInput!) { productUpdate(product: $p) { userErrors { message } } }`, { p: { id: f.product_id, status: "ACTIVE" } });
+    if (d.productUpdate.userErrors?.length) throw new Error(d.productUpdate.userErrors.map((e: any) => e.message).join("; "));
+    await db.from("curatist_catalog").update({ status: "ACTIVE" }).eq("shop", shop).eq("product_id", f.product_id);
+  }
+  await db.from("curatist_fixes").update({ undone_at: new Date().toISOString() }).eq("id", id);
+}
+// Automatic mode, run after each daily refresh once the requirement has started.
+async function autoEnforce(shop: string, token: string) {
+  const { st, req, products } = await requirementState(shop);
+  if (!req || st?.enforce_mode !== "auto" || !requirementActive(req, new Date().toISOString().slice(0, 10)) || !products.length) return 0;
+  if (!(await canWriteProducts(shop, token))) return 0;
+  // A product you put back by hand (undid a fix) stays as you left it.
+  const { data: undone } = await db.from("curatist_fixes").select("product_id").eq("shop", shop).not("undone_at", "is", null);
+  const skip = new Set((undone ?? []).map((r: any) => r.product_id));
+  let n = 0;
+  for (const p of products.slice(0, 200)) {
+    if (skip.has(p.product_id)) continue;
+    try { await applyFix(shop, token, p, autoAction(p), true); n++; } catch (e) { console.error("auto fix", shop, p.product_id, e); }
+  }
+  return n;
+}
+
 async function saveAlerts(shop: string, alerts: Alert[]) {
   if (!alerts.length) return;
   const rows = alerts.map((a) => ({ shop, key: a.key, kind: a.kind, live: a.live, partner: a.partner, title: a.title, detail: a.detail,
@@ -1267,7 +1411,14 @@ async function retailersView(shop: string, days: number) {
     const { data: al } = await db.from("curatist_alerts").select("kind,title,detail,created_at,resolved_at,dismissed_at")
       .eq("shop", link.retailer_shop).eq("partner", link.partner).is("resolved_at", null).is("dismissed_at", null).limit(100);
     const card = scorecards(lines ?? [], partner ? [partner] : [{ name: link.partner }], [], st, now).find((c) => c.partner === link.partner);
-    if (card) shared.set(key, sharedView(card, al ?? [], st));
+    let reqInfo = null;
+    const req = requirementOf(st);
+    if (req) {
+      const { data: cat } = await db.from("curatist_catalog").select("*").eq("shop", link.retailer_shop).eq("partner", link.partner).eq("status", "ACTIVE").limit(5000);
+      const items = (cat ?? []).map((r: any) => ({ ...r, price: Number(r.price), cost: r.cost == null ? null : Number(r.cost) }));
+      reqInfo = { margin: req.margin, from: req.from, products_under: underRequirement(items, req).length, exempt: !!partner?.requirement_exempt };
+    }
+    if (card) shared.set(key, sharedView(card, al ?? [], st, reqInfo));
   }
   const own = retailerCards(mine, now, windows);
   const keys = new Set([...own.map((c) => brandKey(c.retailer)), ...shared.keys()]);
@@ -1403,7 +1554,7 @@ Deno.serve(async (req) => {
       const { data: shops } = await db.from("curatist_shops").select("*").is("uninstalled_at", null).not("access_token", "is", null);
       const done: string[] = [];
       for (const sh of shops ?? []) {
-        try { const t = await tokenFor(sh); if (t) { await sync(sh.shop, t, 30); done.push(sh.shop); } }
+        try { const t = await tokenFor(sh); if (t) { await sync(sh.shop, t, 30); await autoEnforce(sh.shop, t); done.push(sh.shop); } }
         catch (e) { console.error("cron", sh.shop, e); }
       }
       return json({ ok: true, shops: done.length });
@@ -1474,6 +1625,59 @@ Deno.serve(async (req) => {
       case "retailers": {
         const days = Math.min(Math.max(Number(body.days) || 90, 30), 365);
         return json(await retailersView(shop, days));
+      }
+      case "requirement": {
+        if (!plan.features) return json({ locked: true });
+        const { req, exempt, products } = await requirementState(shop);
+        const { data: fixes } = await db.from("curatist_fixes").select("*").eq("shop", shop).order("created_at", { ascending: false }).limit(50);
+        const byPartner: Record<string, number> = {};
+        for (const p of products) byPartner[p.partner] = (byPartner[p.partner] ?? 0) + 1;
+        return json({ requirement: req, active: requirementActive(req, new Date().toISOString().slice(0, 10)), products: products.slice(0, 500),
+          partners: Object.entries(byPartner).map(([name, n]) => ({ name, products: n })).sort((a, b) => b.products - a.products),
+          exempt: [...exempt], can_write: await canWriteProducts(shop, token), fixes: fixes ?? [] });
+      }
+      case "requirement_fix": {
+        if (!plan.features) return fail("Margin enforcement is part of Plus and Pro.", 402);
+        if (!(await canWriteProducts(shop, token))) return fail("Allow The Collectivist to edit products first.", 403);
+        const how = body.how === "draft" ? "draft" : "raise";
+        const { products } = await requirementState(shop);
+        const ids = new Set((Array.isArray(body.product_ids) ? body.product_ids : [body.product_id]).map(String));
+        const chosen = products.filter((p) => ids.has(p.product_id));
+        if (!chosen.length) return fail("Those products already meet your margin.");
+        const done: string[] = [], failed: string[] = [];
+        for (const p of chosen.slice(0, 100)) {
+          try { await applyFix(shop, token, p, how); done.push(p.product_id); } catch (e) { console.error("fix", p.product_id, e); failed.push(p.title); }
+        }
+        try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
+        return json({ ok: true, done: done.length, failed });
+      }
+      case "requirement_undo": {
+        await undoFix(shop, token, String(body.id ?? ""));
+        try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
+        return json({ ok: true });
+      }
+      case "requirement_email": {
+        const { req, products, partners } = await requirementState(shop);
+        if (!req) return fail("Set your margin requirement first.");
+        const name = String(body.partner ?? "");
+        const partner = partners.find((p: any) => p.name === name) ?? null;
+        return json(requirementEmail(String(s!.name ?? ""), partner, products.filter((p) => p.partner === name), req, new Date().toISOString().slice(0, 10)));
+      }
+      case "save_requirement": {
+        const r = body.requirement ?? {};
+        const margin = r.margin === "" || r.margin == null ? null : Number(r.margin);
+        if (margin != null && !(margin > 0 && margin < 90)) return fail("Enter a margin between 1 and 89%.");
+        const from = r.from && /^\d{4}-\d{2}-\d{2}$/.test(String(r.from)) ? String(r.from) : null;
+        const mode = r.mode === "auto" ? "auto" : "tap";
+        if (mode === "auto" && !(await canWriteProducts(shop, token))) return fail("Allow The Collectivist to edit products before turning on automatic fixes.", 403);
+        await db.from("curatist_settings").update({ required_margin: margin, required_from: from, enforce_mode: mode, updated_at: new Date().toISOString() }).eq("shop", shop);
+        if (Array.isArray(r.exempt)) {
+          await db.from("curatist_partners").update({ requirement_exempt: false }).eq("shop", shop);
+          const ex = r.exempt.map(String).slice(0, 500);
+          if (ex.length) await db.from("curatist_partners").update({ requirement_exempt: true }).eq("shop", shop).in("name", ex);
+        }
+        try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
+        return json({ ok: true });
       }
       case "share_scorecards": {
         await db.from("curatist_settings").update({ share_scorecards: !!body.value, share_decided_at: new Date().toISOString() }).eq("shop", shop);

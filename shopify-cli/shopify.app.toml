@@ -7,6 +7,7 @@ embedded = true
 
 [access_scopes]
 scopes = "read_orders,read_products,read_inventory,read_merchant_managed_fulfillment_orders,read_third_party_fulfillment_orders,read_shopify_payments_payouts,read_shopify_payments_accounts"
+optional_scopes = [ "write_products" ]
 use_legacy_install_flow = false
 
 [webhooks]

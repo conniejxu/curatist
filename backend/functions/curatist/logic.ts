@@ -732,10 +732,13 @@ export type SharedView = {
   margin_pct: number | null; target_margin: number | null; fast_ship_days: number;
   flags: string[];
   alerts: { kind: string; title: string; detail: string; since: string }[];
+  requirement: { margin: number; from: string | null; products_under: number; exempt: boolean } | null;
 };
 const SHARED_ALERTS = new Set(["late", "dispute", "refunds", "cost_up", "below_floor", "ship_loss", "removed"]);
-export function sharedView(card: Card, alerts: any[], settings: any): SharedView {
+export function sharedView(card: Card, alerts: any[], settings: any,
+  requirement: { margin: number; from: string | null; products_under: number; exempt: boolean } | null = null): SharedView {
   return {
+    requirement,
     grade: card.grade, score: card.score, status: card.status,
     on_time_pct: card.on_time_pct, avg_ship_days: card.avg_ship_days, late_open: card.late_open,
     cancel_pct: card.cancel_pct, refund_pct: card.refund_pct, orders: card.orders, units: card.units,
@@ -753,8 +756,11 @@ export function standingOf(own: RetailerCard | null, shared: SharedView | null):
   if (shared && shared.status !== "active") return "at_risk";
   if (grade === "C" || grade === "D" || late >= 2) return "at_risk";
   if (shared?.alerts.some((a) => a.kind === "dispute" || a.kind === "removed")) return "at_risk";
-  if (grade === "New") return late ? "watch" : "new";
-  if (grade === "B" || late || (shared && (shared.flags.length || shared.alerts.length))) return "watch";
+  const req = shared?.requirement;
+  const today = new Date().toISOString().slice(0, 10);
+  if (req && !req.exempt && req.products_under && (!req.from || today >= req.from)) return "at_risk";
+  if (grade === "New") return late || (req && !req.exempt && req.products_under) ? "watch" : "new";
+  if (grade === "B" || late || (shared && (shared.flags.length || shared.alerts.length || (req && !req.exempt && req.products_under)))) return "watch";
   return "strong";
 }
 
@@ -766,6 +772,13 @@ export function improvementTips(own: RetailerCard | null, shared: SharedView | n
   const dd = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
   if (shared && shared.status === "paused") tips.push({ w: 100, t: `${name} paused your products. Reach out to ask what would bring you back.` });
   if (shared && shared.status === "ended") tips.push({ w: 100, t: `${name} marked your partnership as ended.` });
+  const rq = shared?.requirement;
+  if (rq && !rq.exempt && rq.products_under) {
+    const started = !rq.from || new Date().toISOString().slice(0, 10) >= rq.from;
+    const when = rq.from ? new Date(rq.from + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }) : "";
+    tips.push({ w: started ? 95 : 88, t: `${name} ${started ? "requires" : `will require from ${when}`} a ${rq.margin}% margin, and ${rq.products_under} of your products ${rq.products_under === 1 ? "is" : "are"} under it. ` +
+      `Add ${name} to a Collective price list with a ${rq.margin}% margin, or ${name} may raise its price or pause ${rq.products_under === 1 ? "it" : "them"}.` });
+  }
   if (own?.late_open) tips.push({ w: 90, t: `Ship ${own.late_orders.slice(0, 4).join(", ")}${own.late_orders.length > 4 ? ` and ${own.late_orders.length - 4} more` : ""} now. ${own.late_open === 1 ? "It's" : "They're"} past ${name}'s ${fast}-day shipping window, and ${name} gets an alert for each one.` });
   const disputes = shared?.alerts.filter((a) => a.kind === "dispute") ?? [];
   if (disputes.length) tips.push({ w: 85, t: `A customer opened a chargeback on ${name}'s order ${disputes.map((a) => a.title.replace(/^Chargeback on\s*/i, "")).join(", ")}. Send ${name} tracking and proof of delivery so they can respond.` });
@@ -799,4 +812,64 @@ export function benchmark(cards: Card[]) {
   const ot = graded.map((c) => c.on_time_pct).filter((x): x is number => x != null);
   return { partners: graded.length, avg_ship_days: ship.length ? round(med(ship)) : null, on_time_pct: ot.length ? Math.round(med(ot)) : null,
     cancel_pct: Math.round(med(graded.map((c) => c.cancel_pct))), refund_pct: Math.round(med(graded.map((c) => c.refund_pct))) };
+}
+
+// ===== Margin requirement (Dec 18, 2026): enforce a partner margin from a set date =====
+// Shopify Collective lets the supplier set your margin (its price list) and never lets you change the cost you pay.
+// What you control as the retailer: your own retail price (price sync off, U.S., since April 2026) and whether the
+// product is active. So enforcement means: tell the partner first, then raise your price to the required margin or
+// hide the product.
+
+export type Requirement = { margin: number; from: string | null }; // from = YYYY-MM-DD, null = not set
+export const requirementOf = (settings: any): Requirement | null =>
+  settings?.required_margin == null || settings.required_margin === "" ? null
+    : { margin: Number(settings.required_margin), from: settings.required_from ? String(settings.required_from).slice(0, 10) : null };
+export const requirementActive = (r: Requirement | null, today: string) => !!r && (!r.from || today >= r.from);
+
+// Lowest price that meets the margin, rounded up to a whole dollar (Fur Elise and Elise Galleria price in whole dollars).
+export function priceForMargin(cost: number, marginPct: number): number {
+  if (!(cost > 0) || marginPct >= 100) return 0;
+  return Math.ceil(cost / (1 - marginPct / 100) - 1e-9);
+}
+
+export type FixVariant = { variant_id: string; title: string; price: number; cost: number; margin_pct: number; new_price: number };
+export type FixProduct = { product_id: string; partner: string; title: string; variants: FixVariant[]; worst_margin: number; max_raise_pct: number };
+
+// Active partner products under the requirement, grouped by product (a product is hidden as a whole).
+// exempt: partner names you've let off (per-partner override); their own min margin still warns as before.
+export function underRequirement(items: CatalogItem[], req: Requirement, exempt: Set<string> = new Set()): FixProduct[] {
+  const byProduct = new Map<string, FixProduct>();
+  for (const it of items) {
+    if (it.status !== "ACTIVE" || exempt.has(it.partner)) continue;
+    const m = marginOf(it.price, it.cost);
+    if (m == null || m >= req.margin - 0.05) continue;
+    const newPrice = priceForMargin(it.cost!, req.margin);
+    const p = byProduct.get(it.product_id) ?? { product_id: it.product_id, partner: it.partner, title: it.title.replace(/ \([^)]*\)$/, ""), variants: [], worst_margin: 100, max_raise_pct: 0 };
+    p.variants.push({ variant_id: it.variant_id, title: it.title, price: it.price, cost: it.cost!, margin_pct: Math.round(m * 10) / 10, new_price: newPrice });
+    p.worst_margin = Math.min(p.worst_margin, round(m));
+    p.max_raise_pct = Math.max(p.max_raise_pct, Math.round(((newPrice - it.price) / it.price) * 100));
+    byProduct.set(it.product_id, p);
+  }
+  return [...byProduct.values()].sort((a, b) => a.worst_margin - b.worst_margin);
+}
+
+// Automatic mode: raise the price when the raise is modest, otherwise hide the product until you or the partner fix it.
+export const autoAction = (p: FixProduct, maxRaisePct = 25): "raise" | "draft" => (p.max_raise_pct <= maxRaisePct ? "raise" : "draft");
+
+const longDate = (d: string) => new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+
+// Notice to a partner before the requirement starts (or once it has), ready for the merchant to send.
+export function requirementEmail(store: string, partner: any, products: FixProduct[], req: Requirement, today: string) {
+  const first = String(partner?.contact_name ?? "").trim().split(/\s+/)[0];
+  const started = requirementActive(req, today);
+  const when = req.from ? longDate(req.from) : "now";
+  const list = products.slice(0, 15).map((p) => `- ${p.title}: ${Math.round(p.worst_margin)}% today`).join("\n");
+  const more = products.length > 15 ? `\n- and ${products.length - 15} more` : "";
+  const body = `Hi${first ? " " + first : ""},\n\n` +
+    (started ? `We now ask every partner on Shopify Collective for a ${req.margin}% margin.` : `Starting ${when}, we're asking every partner on Shopify Collective for a ${req.margin}% margin.`) +
+    ` These products of yours are under it:\n${list}${more}\n\n` +
+    `The simplest fix is adding us to a Collective price list with a ${req.margin}% margin. ` +
+    (started ? `Until then, we may raise our price on these items or pause them.` : `After ${when}, we may raise our price on any item still under it or pause it.`) +
+    `\n\nThank you for working with us!\n${store}`;
+  return { to: partner?.contact_email ?? "", subject: `Our ${req.margin}% partner margin${started ? "" : " from " + when}`, body };
 }
