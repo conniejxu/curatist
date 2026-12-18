@@ -157,7 +157,7 @@ async function gql(shop: string, token: string, query: string, variables: Record
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
-  app { name }
+  app { name } sourceIdentifier poNumber
   disputes { status }
   customAttributes { key value }
   lineItems(first: 50) { nodes {
