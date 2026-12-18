@@ -10,8 +10,9 @@
 //   3. Shopify webhooks: POST with X-Shopify-Topic + X-Shopify-Hmac-Sha256 headers.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { brandKey, catalogAlerts, collectiveChargesByOrder, collectiveMargin, ledger, ledgerCsv, ledgerTotals, nicerName, orderAlerts, parseOrder, partnerEmail, planFor,
-  scorecards, shipLossAlerts, supplierForProduct, type Alert, type CatalogItem, type OrderLine } from "./logic.ts";
+import { benchmark, brandKey, catalogAlerts, collectiveChargesByOrder, collectiveMargin, improvementTips, isSupplierOrder, ledger, ledgerCsv, ledgerTotals,
+  linkMatches, linkVerified, nicerName, orderAlerts, parseOrder, parseSupplierOrder, partnerEmail, planFor, retailerCards, scorecards, sharedView,
+  shipLossAlerts, standingOf, supplierForProduct, type Alert, type CatalogItem, type OrderLine, type SupplierOrder } from "./logic.ts";
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
 const SECRET = Deno.env.get("CURATIST_CLIENT_SECRET")!;
@@ -156,6 +157,7 @@ async function gql(shop: string, token: string, query: string, variables: Record
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt tags displayFulfillmentStatus
+  app { name }
   disputes { status }
   customAttributes { key value }
   lineItems(first: 50) { nodes {
@@ -348,7 +350,19 @@ async function refreshAlerts(shop: string) {
   for (let i = 0; i < toReopen.length; i += 200) await db.from("curatist_alerts").update({ resolved_at: null, dismissed_at: null }).eq("shop", shop).in("key", toReopen.slice(i, i + 200));
 }
 
+// An order a retailer placed with this store through Collective (this store is the supplier).
+async function saveSupplierOrder(shop: string, order: any) {
+  const o = parseSupplierOrder(order);
+  if (!o) return false;
+  const { error } = await db.from("curatist_supplier_orders").upsert({ shop, ...o, updated_at: new Date().toISOString() }, { onConflict: "shop,order_id" });
+  if (error) throw error;
+  // Before Dec 18 such an order could be read as a retailer order with the retailer as a "partner". Clear any of those.
+  await db.from("curatist_order_lines").delete().eq("shop", shop).eq("order_id", o.order_id);
+  return true;
+}
+
 async function saveOrder(shop: string, order: any, vend: { map: Record<string, string>; names: string[] }, seen?: Map<string, Set<string>>) {
+  if (isSupplierOrder(order)) { await saveSupplierOrder(shop, order); return 0; }
   const lines: OrderLine[] = parseOrder(order, vend.map, vend.names, seen);
   if (!lines.length) return 0;
   const rows = lines.map((l) => ({ shop, ...l, updated_at: new Date().toISOString() }));
@@ -380,11 +394,101 @@ async function sync(shop: string, token: string, days = 60) {
   } while (after && pages < 150);
   let matched = 0;
   try { matched = await matchPayouts(shop, token, days); } catch (e) { console.error("payouts", e); }
+  let retailers = 0;
+  try { retailers = await linkRetailers(shop); } catch (e) { console.error("links", e); }
   let catalog = { brands: 0, added: 0 };
   try { catalog = await readCollectiveCatalog(shop, token, seen); } catch (e) { console.error("collective catalog", e); }
   try { await refreshAlerts(shop); } catch (e) { console.error("alerts", e); }
   await db.from("curatist_shops").update({ last_sync_at: new Date().toISOString() }).eq("shop", shop);
-  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched };
+  return { orders, lines: saved, brands: catalog.brands, added: catalog.added, matched, linked_retailers: retailers };
+}
+
+// ---------- supplier side: link to retailers that also use The Collectivist ----------
+// A retailer's partner line names this store's order number, and this store's order names the retailer's order number.
+// When both agree (see linkMatches), the stores are linked. Nothing is shown to the supplier unless the retailer shares.
+async function linkRetailers(shop: string) {
+  const since = new Date(Date.now() - 120 * 864e5).toISOString();
+  const { data: mineRows } = await db.from("curatist_supplier_orders").select("*").eq("shop", shop).gte("created_at", since).limit(5000);
+  const mine = (mineRows ?? []) as SupplierOrder[];
+  if (!mine.length) return 0;
+  const keys = [...new Set(mine.flatMap((o) => [o.order_name, o.order_name.replace(/^#/, "")]))];
+  const found: any[] = [];
+  for (let i = 0; i < keys.length; i += 150) {
+    const { data } = await db.from("curatist_order_lines").select("shop,order_id,order_name,partner,supplier_order,created_at")
+      .in("supplier_order", keys.slice(i, i + 150)).neq("shop", shop).limit(5000);
+    found.push(...(data ?? []));
+  }
+  const groups = new Map<string, any[]>();
+  for (const l of found) { const k = l.shop + "\u0000" + l.partner; if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(l); }
+  const best = new Map<string, { partner: string; matches: number; lines: any[] }>();
+  for (const [k, lines] of groups) {
+    const [retailerShop, partner] = k.split("\u0000");
+    const matches = linkMatches(mine, lines);
+    if (matches > (best.get(retailerShop)?.matches ?? 0)) best.set(retailerShop, { partner, matches, lines });
+  }
+  let linked = 0;
+  for (const [retailerShop, b] of best) {
+    const { count } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", retailerShop).eq("partner", b.partner);
+    if (!linkVerified(b.matches, count ?? 0)) continue;
+    // Name the retailer the way this store's own orders do, so the two views line up.
+    const names = new Map<string, number>();
+    const theirOrders = new Set(b.lines.map((l) => l.order_name.replace(/^#/, "")));
+    for (const o of mine) if (o.retailer_order && theirOrders.has(o.retailer_order.replace(/^#/, ""))) names.set(o.retailer, (names.get(o.retailer) ?? 0) + 1);
+    const retailerName = [...names.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] ?? (await loadShop(retailerShop))?.name ?? retailerShop;
+    await db.from("curatist_links").upsert({ supplier_shop: shop, retailer_shop: retailerShop, partner: b.partner, retailer_name: retailerName,
+      matches: b.matches, verified_at: new Date().toISOString(), updated_at: new Date().toISOString() }, { onConflict: "supplier_shop,retailer_shop" });
+    linked++;
+  }
+  return linked;
+}
+
+// The supplier's "Retailers" view: its own orders from each retailer, plus what each linked retailer that shares sees.
+async function retailersView(shop: string, days: number) {
+  const now = Date.now();
+  const since = new Date(now - days * 864e5).toISOString();
+  const { data: mineRows } = await db.from("curatist_supplier_orders").select("*").eq("shop", shop).gte("created_at", since).limit(10000);
+  const mine = (mineRows ?? []).map((o: any) => ({ ...o, sales: Number(o.sales), refunded: Number(o.refunded) })) as SupplierOrder[];
+  const { data: links } = await db.from("curatist_links").select("*").eq("supplier_shop", shop).not("verified_at", "is", null);
+  const shared = new Map<string, any>();
+  const linkedNames = new Map<string, string>();
+  const windows: Record<string, number> = {};
+  for (const link of links ?? []) {
+    const key = brandKey(link.retailer_name ?? "");
+    linkedNames.set(key, link.retailer_name);
+    const { data: r } = await db.from("curatist_shops").select("name,uninstalled_at").eq("shop", link.retailer_shop).maybeSingle();
+    if (!r || r.uninstalled_at) { linkedNames.delete(key); continue; }
+    const { data: st } = await db.from("curatist_settings").select("*").eq("shop", link.retailer_shop).maybeSingle();
+    if (!st?.share_scorecards) continue;
+    windows[key] = Number(st.fast_ship_days ?? 3);
+    const { data: lines } = await db.from("curatist_order_lines").select("*").eq("shop", link.retailer_shop).eq("partner", link.partner).gte("created_at", since).limit(5000);
+    const { data: partner } = await db.from("curatist_partners").select("*").eq("shop", link.retailer_shop).eq("name", link.partner).maybeSingle();
+    const { data: al } = await db.from("curatist_alerts").select("kind,title,detail,created_at,resolved_at,dismissed_at")
+      .eq("shop", link.retailer_shop).eq("partner", link.partner).is("resolved_at", null).is("dismissed_at", null).limit(100);
+    const card = scorecards(lines ?? [], partner ? [partner] : [{ name: link.partner }], [], st, now).find((c) => c.partner === link.partner);
+    if (card) shared.set(key, sharedView(card, al ?? [], st));
+  }
+  const own = retailerCards(mine, now, windows);
+  const keys = new Set([...own.map((c) => brandKey(c.retailer)), ...shared.keys()]);
+  const rows = [...keys].map((key) => {
+    const o = own.find((c) => brandKey(c.retailer) === key) ?? null;
+    const v = shared.get(key) ?? null;
+    return { retailer: o?.retailer ?? linkedNames.get(key) ?? key, own: o, shared: v,
+      link: v ? "shared" : linkedNames.has(key) ? "private" : "unlinked", standing: standingOf(o, v), tips: improvementTips(o, v) };
+  });
+  const rank: Record<string, number> = { at_risk: 0, watch: 1, new: 2, strong: 3 };
+  rows.sort((a, b) => rank[a.standing] - rank[b.standing] || (b.own?.sales ?? 0) - (a.own?.sales ?? 0));
+  // Typical supplier, across retailers that share, never naming anyone.
+  let bench = null;
+  const { data: sharers } = await db.from("curatist_settings").select("shop,fast_ship_days").eq("share_scorecards", true).limit(200);
+  if ((sharers ?? []).length) {
+    const all: any[] = [];
+    for (const sh of sharers ?? []) {
+      const { data: l } = await db.from("curatist_order_lines").select("*").eq("shop", sh.shop).gte("created_at", since).limit(5000);
+      all.push(...scorecards(l ?? [], [], [], sh, now).filter((c) => c.orders));
+    }
+    bench = benchmark(all);
+  }
+  return { days, retailers: rows, benchmark: bench, linked: (links ?? []).length };
 }
 
 async function currentPlan(shop: string, token: string, app: App) {
@@ -546,22 +650,33 @@ Deno.serve(async (req) => {
         const p = planFor(cur.plan);
         const { data: settings } = await db.from("curatist_settings").select("*").eq("shop", shop).single();
         const { count: lines } = await db.from("curatist_order_lines").select("order_id", { count: "exact", head: true }).eq("shop", shop);
+        const { count: supplierOrders } = await db.from("curatist_supplier_orders").select("order_id", { count: "exact", head: true }).eq("shop", shop);
         const { count: newApps } = await db.from("curatist_applications").select("id", { count: "exact", head: true }).eq("shop", shop).eq("status", "new");
         let alertQ = db.from("curatist_alerts").select("id", { count: "exact", head: true }).eq("shop", shop).is("resolved_at", null).is("dismissed_at", null);
         if (!p.features) alertQ = alertQ.eq("kind", "late");
         const { count: openAlerts } = await alertQ;
         // Refresh in the background when the last read is over 12 hours old, so alerts are current when you open the app.
-        const stale = (lines ?? 0) > 0 && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
+        const stale = ((lines ?? 0) > 0 || (supplierOrders ?? 0) > 0) && (!s!.last_sync_at || Date.now() - Date.parse(s!.last_sync_at) > 12 * 3600e3);
         if (stale) {
           const job = sync(shop, token, 30).catch((e) => console.error("auto sync", e));
           (globalThis as any).EdgeRuntime?.waitUntil?.(job);
         }
         return json({ shop, name: s!.name, plan: cur, private: app.private, features: p.features,
           order_cap: Number.isFinite(p.orders) ? p.orders : null, orders_30d: await ordersLast30(),
-          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0,
+          settings, synced: s!.last_sync_at, refreshing: stale, has_orders: (lines ?? 0) > 0, supplier_orders: supplierOrders ?? 0,
           new_applications: newApps ?? 0, open_alerts: openAlerts ?? 0 });
       }
       case "sync": return json(await sync(shop, token, Math.min(Number(body.days) || 60, 60)));
+
+      // Supplier side. Free on every plan for now (pricing for the supplier side not decided).
+      case "retailers": {
+        const days = Math.min(Math.max(Number(body.days) || 90, 30), 365);
+        return json(await retailersView(shop, days));
+      }
+      case "share_scorecards": {
+        await db.from("curatist_settings").update({ share_scorecards: !!body.value, share_decided_at: new Date().toISOString() }).eq("shop", shop);
+        return json({ ok: true });
+      }
 
       case "scorecards": {
         const days = Math.min(Math.max(Number(body.days) || 90, 7), 365);
