@@ -882,3 +882,125 @@ export function requirementEmail(store: string, partner: any, products: FixProdu
     `\n\nThank you for working with us!\n${store}`;
   return { to: partner?.contact_email ?? "", subject: `Our ${req.margin}% partner margin${started ? "" : " from " + when}`, body };
 }
+
+// ===== Replace an edited order (Dec 30, 2026) =====
+// Editing a Collective order on the retailer side leaves the partner unable to accept the new fulfillment request.
+// The fix is to cancel the order and place an exact copy with the right items. These helpers find the stuck orders
+// and build the copy; the server runs the Shopify calls.
+
+const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD"]);
+const STUCK_REQUEST = new Set(["UNSUBMITTED", "REJECTED", "CANCELLATION_REJECTED"]);
+
+// Names that mark a fulfillment order as a partner's: Collective's supplier attributes, plus saved partners and vendors.
+function partnerKeys(order: any, vendorMap: Record<string, string>, knownPartners: string[]): Set<string> {
+  const keys = new Set<string>();
+  for (const s of suppliersOf(order)) keys.add(brandKey(s.name));
+  for (const p of knownPartners) keys.add(brandKey(p));
+  for (const [v, p] of Object.entries(vendorMap)) { keys.add(brandKey(v)); keys.add(brandKey(p)); }
+  keys.delete("");
+  return keys;
+}
+
+export type StuckOrder = { id: string; name: string; created_at: string; partners: string[]; reason: "edited" | "declined" };
+
+// An open order is stuck when a partner's fulfillment order is still open but its request was never sent,
+// was declined, or a cancel was refused, and the order was edited (or the partner declined it outright).
+export function stuckAfterEdit(order: any, vendorMap: Record<string, string> = {}, knownPartners: string[] = [], now = Date.now()): StuckOrder | null {
+  if (!order || order.cancelledAt || order.closed) return null;
+  if (now - Date.parse(order.createdAt) < 10 * 60e3) return null; // Collective needs a few minutes to send the first request
+  const keys = partnerKeys(order, vendorMap, knownPartners);
+  const vendorOf = new Map<string, string>();
+  for (const li of order.lineItems?.nodes ?? []) vendorOf.set(li.id, String(li.vendor ?? ""));
+  const partners = new Set<string>();
+  let declined = false;
+  for (const fo of order.fulfillmentOrders?.nodes ?? []) {
+    if (!OPEN_FO.has(fo.status) || !STUCK_REQUEST.has(fo.requestStatus)) continue;
+    const loc = String(fo.assignedLocation?.name ?? "");
+    const vendors = (fo.lineItems?.nodes ?? []).map((n: any) => vendorOf.get(n.lineItem?.id) ?? "");
+    const isPartner = keys.has(brandKey(loc)) || vendors.some((v: string) => keys.has(brandKey(v)));
+    if (!isPartner) continue;
+    partners.add(suppliersOf(order).find((s) => brandKey(s.name) === brandKey(loc))?.name ?? vendorMap[vendors[0]?.toLowerCase()] ?? (loc || vendors[0] || "Partner"));
+    if (fo.requestStatus === "REJECTED") declined = true;
+  }
+  if (!partners.size) return null;
+  if (!order.edited && !declined) return null;
+  return { id: order.id, name: order.name, created_at: order.createdAt, partners: [...partners], reason: order.edited ? "edited" : "declined" };
+}
+
+export type ReplaceEdits = { quantities?: Record<string, number>; add?: { variant_id: string; title: string; quantity: number; price: number }[] };
+export type ReplacePlan = {
+  input: Record<string, unknown>;
+  lines: { title: string; quantity: number; price: number; custom: boolean }[];
+  shipping: number;
+  subtotal: number;
+  paid: number;
+  currency: string;
+  warnings: string[];
+};
+
+const addr = (a: any) => a ? {
+  address1: a.address1 ?? undefined, address2: a.address2 ?? undefined, city: a.city ?? undefined, company: a.company ?? undefined,
+  countryCode: a.countryCodeV2 ?? undefined, provinceCode: a.provinceCode ?? undefined, zip: a.zip ?? undefined,
+  firstName: a.firstName ?? undefined, lastName: a.lastName ?? undefined, phone: a.phone ?? undefined,
+} : undefined;
+
+// The exact copy of an order, with the current (edited) items and prices, as a DraftOrderInput.
+// Prices are each item's price after discounts, so the new total matches what the customer paid for those items.
+export function replacementDraft(order: any, edits: ReplaceEdits = {}): ReplacePlan {
+  const currency = order.presentmentCurrencyCode ?? order.currentTotalPriceSet?.presentmentMoney?.currencyCode ?? "USD";
+  const unit = (li: any) => money(li.discountedUnitPriceAfterAllDiscountsSet?.presentmentMoney?.amount ?? li.discountedUnitPriceAfterAllDiscountsSet?.shopMoney?.amount);
+  const warnings: string[] = [];
+  const lineItems: any[] = [];
+  const lines: ReplacePlan["lines"] = [];
+  for (const li of order.lineItems?.nodes ?? []) {
+    const q = edits.quantities?.[li.id] ?? li.currentQuantity ?? li.quantity;
+    const quantity = Math.max(0, Math.floor(Number(q) || 0));
+    if (!quantity) continue;
+    const price = round(unit(li));
+    const attrs = (li.customAttributes ?? []).filter((a: any) => a.key && a.value != null).map((a: any) => ({ key: a.key, value: String(a.value) }));
+    const custom = !li.variant?.id;
+    if (custom) {
+      warnings.push(`"${li.title}" is no longer in your catalog, so it goes on the new order as a custom item. Collective can't send custom items to a partner.`);
+      lineItems.push({ title: li.title, quantity, originalUnitPriceWithCurrency: { amount: price.toFixed(2), currencyCode: currency },
+        requiresShipping: li.requiresShipping ?? true, taxable: li.taxable ?? true, sku: li.sku ?? undefined, customAttributes: attrs });
+    } else {
+      lineItems.push({ variantId: li.variant.id, quantity, priceOverride: { amount: price.toFixed(2), currencyCode: currency }, customAttributes: attrs });
+    }
+    lines.push({ title: li.title, quantity, price, custom });
+  }
+  for (const a of edits.add ?? []) {
+    const quantity = Math.max(0, Math.floor(Number(a.quantity) || 0));
+    if (!quantity || !a.variant_id) continue;
+    const price = round(money(a.price));
+    lineItems.push({ variantId: a.variant_id, quantity, priceOverride: { amount: price.toFixed(2), currencyCode: currency } });
+    lines.push({ title: a.title, quantity, price, custom: false });
+  }
+  if (!lineItems.length) throw new Error("The new order needs at least one item.");
+
+  const ship = (order.shippingLines?.nodes ?? []).filter((s: any) => !s.isRemoved);
+  const shipping = round(ship.reduce((x: number, s: any) => x + money(s.discountedPriceSet?.presentmentMoney?.amount ?? s.discountedPriceSet?.shopMoney?.amount), 0));
+  if (ship.length > 1) warnings.push("The order had more than one shipping line. The new order has one with their combined price.");
+
+  // Collective adds its own tags and supplier attributes to the new order; copying the old ones would point at the old partner orders.
+  const supplierNames = new Set(suppliersOf(order).map((s) => s.name.toLowerCase()));
+  const tags = [...(order.tags ?? []).filter((t: string) => t !== "Shopify Collective" && !supplierNames.has(String(t).toLowerCase()) && t !== "Replacement"), "Replacement"];
+  const customAttributes = (order.customAttributes ?? [])
+    .filter((a: any) => a.key && !/ orders$/.test(a.key) && !/ shipping cost to this zone$/.test(a.key))
+    .map((a: any) => ({ key: a.key, value: String(a.value ?? "") }));
+  customAttributes.push({ key: "Replaces order", value: String(order.name) });
+
+  const input: Record<string, unknown> = {
+    lineItems, tags, customAttributes,
+    note: [`Replaces ${order.name} (cancelled after an edit).`, order.note].filter(Boolean).join("\n\n"),
+    email: order.email ?? undefined, phone: order.phone ?? undefined,
+    shippingAddress: addr(order.shippingAddress), billingAddress: addr(order.billingAddress),
+    taxExempt: !!order.taxExempt, presentmentCurrencyCode: currency, poNumber: order.poNumber ?? undefined,
+    ...(order.customer?.id ? { purchasingEntity: { customerId: order.customer.id } } : {}),
+    ...(ship.length ? { shippingLine: { title: ship[0].title ?? "Shipping", priceWithCurrency: { amount: shipping.toFixed(2), currencyCode: currency } } } : {}),
+  };
+  if (!order.shippingAddress && lineItems.some((l) => l.requiresShipping !== false)) warnings.push("The order has no shipping address. Add one on the new order before the partner can ship it.");
+
+  const subtotal = round(lines.reduce((x, l) => x + l.price * l.quantity, 0));
+  const paid = round(money(order.netPaymentSet?.presentmentMoney?.amount ?? order.netPaymentSet?.shopMoney?.amount));
+  return { input, lines, shipping, subtotal, paid, currency, warnings };
+}
