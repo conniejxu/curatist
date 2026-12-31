@@ -1609,9 +1609,17 @@ const REPLACE_FIELDS = `
 async function stuckOrders(shop: string, token: string) {
   const vend = await partnerVendors(shop);
   const since = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10);
-  const d: any = await gql(shop, token, `query($q: String) { orders(first: 100, sortKey: CREATED_AT, reverse: true, query: $q) { nodes { ${STUCK_FIELDS} } } }`,
-    { q: `tag:'Shopify Collective' status:open created_at:>=${since}` });
-  return (d.orders.nodes ?? []).map((o: any) => stuckAfterEdit(o, vend.map, vend.names)).filter(Boolean);
+  // 100 orders at once costs more than Shopify's 1,000-point query limit, so we read 40 at a time (up to 200).
+  const nodes: any[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < 5; page++) {
+    const d: any = await gql(shop, token, `query($q: String, $after: String) { orders(first: 40, after: $after, sortKey: CREATED_AT, reverse: true, query: $q) { nodes { ${STUCK_FIELDS} } pageInfo { hasNextPage endCursor } } }`,
+      { q: `tag:'Shopify Collective' status:open created_at:>=${since}`, after });
+    nodes.push(...(d.orders.nodes ?? []));
+    if (!d.orders.pageInfo?.hasNextPage) break;
+    after = d.orders.pageInfo.endCursor;
+  }
+  return nodes.map((o: any) => stuckAfterEdit(o, vend.map, vend.names)).filter(Boolean);
 }
 async function replacePlan(shop: string, token: string, orderId: string, edits: any) {
   const d: any = await gql(shop, token, `query($id: ID!) { order(id: $id) { ${REPLACE_FIELDS} } }`, { id: orderId });
