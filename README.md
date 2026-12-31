@@ -117,3 +117,13 @@ Deploy order (nothing below is live yet):
 ## Next round ideas
 
 Automatic return labels, partner email reminders for late orders, Brand plan pricing for the supplier side, Collective product-page mapping, and an "AI shopping ready" check of partner catalogs.
+
+## Dec 30, 2026: replace an edited order
+
+When a retailer edits a Shopify Collective order, the partner can't accept the new fulfillment request and the order gets stuck. The Alerts tab now lists those orders (edited, or declined by the partner, with a partner fulfillment order still open and unsent) and offers **Replace order**: an exact copy for the same customer, address, item prices after discounts, and shipping, with quantities you can change and products you can add. The app places the copy first (draft order completed as paid, since the customer already paid), then cancels the old order without a refund and without emailing the customer. Collective sends the copy to the partner on its own. Each replacement is logged in `curatist_replacements`.
+
+- Optional scopes `write_orders` + `write_draft_orders`, asked for in the app the first time (public app: `shopify-cli/shopify.app.toml`; private copies: add them in the Dev Dashboard version).
+- Copying the address and customer needs protected customer data access (name, address, email, phone) on each app. Nothing is stored; the server passes them straight from the old order to the new one.
+- Tests: `node --experimental-strip-types backend/functions/curatist/test/replace.test.ts`.
+
+Deploy order: run `backend/curatist-replace-orders.sql`, deploy `bundle.ts`, add the scopes and customer data access to each app version, then merge the pages.

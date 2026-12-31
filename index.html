@@ -137,6 +137,7 @@ const INFO = {
   standing: ['Your standing', `<p><strong>Strong</strong> means an A with nothing open. <strong>Watch</strong> means a B, an order running late, or an open alert. <strong>At risk</strong> means a C or D, two or more late orders, a chargeback, products going off sale, or a retailer that paused you.</p>`],
   sharing: ['What partners see', `<p>When you share, each partner brand that also uses The Collectivist sees its own scorecard from your store: its grade, shipping times, cancellations, refunds, your margin on its products against your target, your shipping window, and your open alerts about its orders and prices.</p><p>They never see your profit, sales totals, other partners, tiers, notes, contacts, or anything about your customers. We only link a brand to your store after its orders and yours point at each other, so a store can't pose as your partner. Turn this off any time.</p>`],
   requirement: ['Margin requirement', `<p>The margin every partner must give you on Shopify Collective, and the date it starts. Margin is your price minus what you pay, as a share of your price.</p><p>Valued partners are held to your Valued margin instead (set in Settings), and a partner with its own agreed margin on the Partners tab is held to that.</p><p>Collective doesn't let a retailer change what it pays a partner. Only the partner can, by adding you to a price list with a bigger margin. So when a product is under your requirement, we can email the partner, raise your own price until the margin is met (rounded up to a whole dollar), or hide the product until it's fixed. Every change can be undone.</p>`],
+  replace: ['Replacing an edited order', `<p>When you edit a Shopify Collective order, Shopify sends your partner a new request that they can't accept, so the order gets stuck.</p><p>Replacing it places an exact copy for the same customer, address, item prices, and shipping, with the items you want. Then the old order is cancelled without a refund, so the customer's payment stays where it is and nobody is emailed. Collective sends the copy to your partner like any new order.</p><p>Taxes are worked out again on the copy. If its total differs from what the customer paid, collect or refund the difference on the new order.</p>`],
   link: ['How retailers are linked', `<p>Retailers that also use The Collectivist are linked to you automatically. We match your Collective order numbers with theirs, so only real partners are linked.</p><p>A linked retailer that chooses to share shows you the exact scorecard they see. Everyone else is graded from your own orders, with the same formula their app would use.</p>`],
 };
 const info = k => `<button type="button" class="info" data-info="${k}" aria-label="${esc(INFO[k][0])}">i</button>`;
@@ -174,6 +175,7 @@ async function alerts() {
       <div><b>${$m(atStake)}</b><span class="meta">Sales waiting or disputed</span></div>
       <div><b>${new Set(list.map(a => a.partner)).size}</b><span class="meta">Partners involved</span></div>
     </div>
+    <div id="stuckBox"></div>
     ${locked ? lockCard(`${locked} more alert${locked === 1 ? '' : 's'} on margins, chargebacks, refunds, and products off sale`, locked === 1 ? 'is' : 'are') : ''}
     ${list.length ? Object.entries(groups).map(([p, L]) => `<div class="card"><div class="row"><h2>${esc(p)}</h2>
         <button class="b ghost sm" data-mail="${esc(p)}">Email ${esc(p)}</button></div>
@@ -187,6 +189,72 @@ async function alerts() {
   out.querySelectorAll('[data-x]').forEach(b => b.onclick = async () => { await call('dismiss_alert', { id: b.dataset.x }); S.open_alerts = Math.max(0, S.open_alerts - 1); show(); });
   out.querySelectorAll('[data-mail]').forEach(b => b.onclick = () => mailPartner(b.dataset.mail).catch(e => toast(e.message, true)));
   out.querySelectorAll('[data-order]').forEach(b => b.onclick = () => open(`shopify://admin/orders/${b.dataset.order.split('/').pop()}`, '_top'));
+  stuckCard().catch(() => {});
+}
+
+// ---------- Replace an edited order ----------
+// Editing a Collective order leaves the partner unable to accept it. We cancel it and place an exact copy in one go.
+async function stuckCard() {
+  const box = document.getElementById('stuckBox'); if (!box) return;
+  const { orders } = await call('stuck_orders');
+  box.innerHTML = `<div class="card"><div class="row"><h2>${orders.length ? `${orders.length} order${orders.length === 1 ? '' : 's'} your partners <em>can't accept</em>` : `Edited a <em>Collective order?</em>`}</h2>
+      <form id="rpFind" class="row" style="gap:6px;flex-wrap:nowrap"><input name="name" placeholder="Order number" aria-label="Order number" style="width:130px;margin:0"><button class="b ghost sm">Replace an order</button></form></div>
+    ${orders.length ? orders.map(o => `<div class="alert"><span class="dot bad"></span>
+      <div><h3>${esc(o.name)} · ${esc(o.partners.join(', '))}</h3><p class="meta" style="margin:0">${o.reason === 'edited' ? 'Edited' : 'Declined by the partner'} · placed ${day(o.created_at)}</p>
+      <p style="margin:4px 0 0">${o.reason === 'edited' ? `After an edit, ${esc(o.partners.join(' and '))} can't accept this order. Replace it with an exact copy that has the right items.` : `${esc(o.partners.join(' and '))} declined this order. If the items need to change, replace it with a corrected copy.`}${info('replace')}</p></div>
+      <div class="acts"><button class="b sm" data-rp="${esc(o.id)}">Replace order</button><button class="b ghost sm" data-order="${esc(o.id)}">Open order</button></div></div>`).join('')
+    : `<p class="meta" style="margin:0">Shopify won't let a partner accept an order you've edited. Enter its number and we'll cancel it and place an exact copy with the right items, in one step.${info('replace')}</p>`}</div>`;
+  box.querySelectorAll('[data-rp]').forEach(b => b.onclick = () => replaceDialog({ order_id: b.dataset.rp }));
+  box.querySelectorAll('[data-order]').forEach(b => b.onclick = () => open(`shopify://admin/orders/${b.dataset.order.split('/').pop()}`, '_top'));
+  document.getElementById('rpFind').onsubmit = e => { e.preventDefault(); const name = new FormData(e.target).get('name'); if (String(name).trim()) replaceDialog({ name }); };
+}
+async function replaceDialog(ref) {
+  let r;
+  try { r = await call('replace_preview', ref); } catch (err) { return toast(err.message, true); }
+  const o = r.order, cur = r.currency;
+  const m2 = n => Number(n).toLocaleString(undefined, { style: 'currency', currency: cur });
+  const items = o.items.map(i => ({ ...i, qty: i.quantity }));
+  const added = [];
+  const render = () => {
+    const sub = items.reduce((x, i) => x + i.price * i.qty, 0) + added.reduce((x, a) => x + a.price * a.quantity, 0);
+    const diff = Math.round((sub + r.shipping - r.paid) * 100) / 100;
+    modal(`<h2>Replace <em>${esc(o.name)}</em></h2>
+      <p>We'll place an exact copy for the same customer, address, prices, and shipping, then cancel ${esc(o.name)} without a refund. Collective sends the new order to your partner on its own.</p>
+      ${r.warnings.map(w => `<p class="err">${esc(w)}</p>`).join('')}
+      <table class="rqt"><tr><th>Item</th><th class="num">Price</th><th class="num">Qty</th></tr>
+      ${items.map((i, k) => `<tr><td>${esc(i.title)}<br><span class="meta">${esc(i.vendor)}</span></td><td class="num">${m2(i.price)}</td><td class="num"><input type="number" min="0" step="1" value="${i.qty}" data-q="${k}" style="width:64px;margin:0" aria-label="Quantity of ${esc(i.title)}"></td></tr>`).join('')}
+      ${added.map((a, k) => `<tr><td>${esc(a.title)} <span class="meta">added</span><br><span class="meta">${esc(a.vendor || '')}</span></td><td class="num">${m2(a.price)}</td><td class="num"><input type="number" min="0" step="1" value="${a.quantity}" data-aq="${k}" style="width:64px;margin:0" aria-label="Quantity of ${esc(a.title)}"></td></tr>`).join('')}
+      </table>
+      <form id="rpAdd" class="row" style="gap:6px;margin:10px 0;flex-wrap:nowrap"><input name="q" placeholder="Add a product" aria-label="Add a product" style="margin:0"><button class="b ghost sm">Find</button></form><div id="rpHits"></div>
+      <p style="margin-top:10px">Items ${m2(sub)} · Shipping ${m2(r.shipping)} · <strong>New order ${m2(sub + r.shipping)}</strong> before tax<br>
+      <span class="meta">The customer has paid ${m2(r.paid)} on ${esc(o.name)}.${Math.abs(diff) >= 0.01 ? ` The new order is ${m2(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} before tax. Collect or refund the difference on the new order.` : ''}</span></p>
+      <p style="margin-top:14px">${r.missing_scopes.length ? `<button class="b" id="rpAllow">Allow order changes</button>` : `<button class="b" id="rpGo">Cancel ${esc(o.name)} and place the copy</button>`} <button type="button" class="b ghost" onclick="this.closest('dialog').close()">Not now</button></p>
+      ${r.missing_scopes.length ? `<p class="meta">Shopify asks you once to let The Collectivist create and cancel orders.</p>` : ''}`);
+    dlgBody.querySelectorAll('[data-q]').forEach(inp => inp.onchange = () => { items[inp.dataset.q].qty = Math.max(0, Math.floor(Number(inp.value) || 0)); render(); });
+    dlgBody.querySelectorAll('[data-aq]').forEach(inp => inp.onchange = () => { added[inp.dataset.aq].quantity = Math.max(0, Math.floor(Number(inp.value) || 0)); render(); });
+    document.getElementById('rpAdd').onsubmit = async e => { e.preventDefault(); const q = new FormData(e.target).get('q');
+      try { const { variants } = await call('find_variant', { q });
+        const hits = document.getElementById('rpHits');
+        hits.innerHTML = variants.length ? variants.map((v, k) => `<div class="row" style="padding:4px 0"><span>${esc(v.title)} <span class="meta">${esc(v.vendor)} · ${m2(v.price)}</span></span><button class="b ghost sm" data-hit="${k}">Add</button></div>`).join('') : '<p class="meta">No products match.</p>';
+        hits.querySelectorAll('[data-hit]').forEach(b => b.onclick = () => { const v = variants[b.dataset.hit]; added.push({ variant_id: v.id, title: v.title, vendor: v.vendor, price: v.price, quantity: 1 }); render(); });
+      } catch (err) { toast(err.message, true); } };
+    const allow = document.getElementById('rpAllow');
+    if (allow) allow.onclick = async () => { try { const g = await shopify.scopes.request(['write_orders', 'write_draft_orders']); if (g?.result === 'granted-all') { r.missing_scopes = []; render(); } } catch { toast('Shopify didn\'t allow it. Try again from Settings > Apps.', true); } };
+    const go = document.getElementById('rpGo');
+    if (go) go.onclick = async () => {
+      if (!items.some(i => i.qty > 0) && !added.some(a => a.quantity > 0)) return toast('The new order needs at least one item.', true);
+      go.disabled = true; go.textContent = 'Placing the copy…';
+      const edits = { quantities: Object.fromEntries(items.map(i => [i.id, i.qty])), add: added.filter(a => a.quantity > 0) };
+      try { const x = await call('replace_order', { order_id: o.id, edits });
+        dlg.close();
+        if (x.cancelled) toast(`${x.new_order.name} placed and ${o.name} cancelled`); else toast(x.error, true);
+        modal(`<h2>${esc(x.new_order.name)} <em>is placed</em></h2><p>${x.cancelled ? `${esc(o.name)} is cancelled without a refund. Your partner gets ${esc(x.new_order.name)} in a few minutes.` : esc(x.error)}</p>
+          <p style="margin-top:14px"><button class="b sm" onclick="open('shopify://admin/orders/${esc(x.new_order.id.split('/').pop())}','_top')">Open ${esc(x.new_order.name)}</button> <button class="b ghost sm" onclick="this.closest('dialog').close()">Done</button></p>`);
+        stuckCard().catch(() => {});
+      } catch (err) { go.disabled = false; go.textContent = `Cancel ${o.name} and place the copy`; toast(err.message, true); }
+    };
+  };
+  render();
 }
 function shareAsk() {
   if (S.settings.share_scorecards != null) return '';

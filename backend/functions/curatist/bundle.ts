@@ -896,6 +896,128 @@ export function requirementEmail(store: string, partner: any, products: FixProdu
     `\n\nThank you for working with us!\n${store}`;
   return { to: partner?.contact_email ?? "", subject: `Our ${req.margin}% partner margin${started ? "" : " from " + when}`, body };
 }
+
+// ===== Replace an edited order (Dec 30, 2026) =====
+// Editing a Collective order on the retailer side leaves the partner unable to accept the new fulfillment request.
+// The fix is to cancel the order and place an exact copy with the right items. These helpers find the stuck orders
+// and build the copy; the server runs the Shopify calls.
+
+const OPEN_FO = new Set(["OPEN", "IN_PROGRESS", "SCHEDULED", "ON_HOLD"]);
+const STUCK_REQUEST = new Set(["UNSUBMITTED", "REJECTED", "CANCELLATION_REJECTED"]);
+
+// Names that mark a fulfillment order as a partner's: Collective's supplier attributes, plus saved partners and vendors.
+function partnerKeys(order: any, vendorMap: Record<string, string>, knownPartners: string[]): Set<string> {
+  const keys = new Set<string>();
+  for (const s of suppliersOf(order)) keys.add(brandKey(s.name));
+  for (const p of knownPartners) keys.add(brandKey(p));
+  for (const [v, p] of Object.entries(vendorMap)) { keys.add(brandKey(v)); keys.add(brandKey(p)); }
+  keys.delete("");
+  return keys;
+}
+
+export type StuckOrder = { id: string; name: string; created_at: string; partners: string[]; reason: "edited" | "declined" };
+
+// An open order is stuck when a partner's fulfillment order is still open but its request was never sent,
+// was declined, or a cancel was refused, and the order was edited (or the partner declined it outright).
+export function stuckAfterEdit(order: any, vendorMap: Record<string, string> = {}, knownPartners: string[] = [], now = Date.now()): StuckOrder | null {
+  if (!order || order.cancelledAt || order.closed) return null;
+  if (now - Date.parse(order.createdAt) < 10 * 60e3) return null; // Collective needs a few minutes to send the first request
+  const keys = partnerKeys(order, vendorMap, knownPartners);
+  const vendorOf = new Map<string, string>();
+  for (const li of order.lineItems?.nodes ?? []) vendorOf.set(li.id, String(li.vendor ?? ""));
+  const partners = new Set<string>();
+  let declined = false;
+  for (const fo of order.fulfillmentOrders?.nodes ?? []) {
+    if (!OPEN_FO.has(fo.status) || !STUCK_REQUEST.has(fo.requestStatus)) continue;
+    const loc = String(fo.assignedLocation?.name ?? "");
+    const vendors = (fo.lineItems?.nodes ?? []).map((n: any) => vendorOf.get(n.lineItem?.id) ?? "");
+    const isPartner = keys.has(brandKey(loc)) || vendors.some((v: string) => keys.has(brandKey(v)));
+    if (!isPartner) continue;
+    partners.add(suppliersOf(order).find((s) => brandKey(s.name) === brandKey(loc))?.name ?? vendorMap[vendors[0]?.toLowerCase()] ?? (loc || vendors[0] || "Partner"));
+    if (fo.requestStatus === "REJECTED") declined = true;
+  }
+  if (!partners.size) return null;
+  if (!order.edited && !declined) return null;
+  return { id: order.id, name: order.name, created_at: order.createdAt, partners: [...partners], reason: order.edited ? "edited" : "declined" };
+}
+
+export type ReplaceEdits = { quantities?: Record<string, number>; add?: { variant_id: string; title: string; quantity: number; price: number }[] };
+export type ReplacePlan = {
+  input: Record<string, unknown>;
+  lines: { title: string; quantity: number; price: number; custom: boolean }[];
+  shipping: number;
+  subtotal: number;
+  paid: number;
+  currency: string;
+  warnings: string[];
+};
+
+const addr = (a: any) => a ? {
+  address1: a.address1 ?? undefined, address2: a.address2 ?? undefined, city: a.city ?? undefined, company: a.company ?? undefined,
+  countryCode: a.countryCodeV2 ?? undefined, provinceCode: a.provinceCode ?? undefined, zip: a.zip ?? undefined,
+  firstName: a.firstName ?? undefined, lastName: a.lastName ?? undefined, phone: a.phone ?? undefined,
+} : undefined;
+
+// The exact copy of an order, with the current (edited) items and prices, as a DraftOrderInput.
+// Prices are each item's price after discounts, so the new total matches what the customer paid for those items.
+export function replacementDraft(order: any, edits: ReplaceEdits = {}): ReplacePlan {
+  const currency = order.presentmentCurrencyCode ?? order.currentTotalPriceSet?.presentmentMoney?.currencyCode ?? "USD";
+  const unit = (li: any) => money(li.discountedUnitPriceAfterAllDiscountsSet?.presentmentMoney?.amount ?? li.discountedUnitPriceAfterAllDiscountsSet?.shopMoney?.amount);
+  const warnings: string[] = [];
+  const lineItems: any[] = [];
+  const lines: ReplacePlan["lines"] = [];
+  for (const li of order.lineItems?.nodes ?? []) {
+    const q = edits.quantities?.[li.id] ?? li.currentQuantity ?? li.quantity;
+    const quantity = Math.max(0, Math.floor(Number(q) || 0));
+    if (!quantity) continue;
+    const price = round(unit(li));
+    const attrs = (li.customAttributes ?? []).filter((a: any) => a.key && a.value != null).map((a: any) => ({ key: a.key, value: String(a.value) }));
+    const custom = !li.variant?.id;
+    if (custom) {
+      warnings.push(`"${li.title}" is no longer in your catalog, so it goes on the new order as a custom item. Collective can't send custom items to a partner.`);
+      lineItems.push({ title: li.title, quantity, originalUnitPriceWithCurrency: { amount: price.toFixed(2), currencyCode: currency },
+        requiresShipping: li.requiresShipping ?? true, taxable: li.taxable ?? true, sku: li.sku ?? undefined, customAttributes: attrs });
+    } else {
+      lineItems.push({ variantId: li.variant.id, quantity, priceOverride: { amount: price.toFixed(2), currencyCode: currency }, customAttributes: attrs });
+    }
+    lines.push({ title: li.title, quantity, price, custom });
+  }
+  for (const a of edits.add ?? []) {
+    const quantity = Math.max(0, Math.floor(Number(a.quantity) || 0));
+    if (!quantity || !a.variant_id) continue;
+    const price = round(money(a.price));
+    lineItems.push({ variantId: a.variant_id, quantity, priceOverride: { amount: price.toFixed(2), currencyCode: currency } });
+    lines.push({ title: a.title, quantity, price, custom: false });
+  }
+  if (!lineItems.length) throw new Error("The new order needs at least one item.");
+
+  const ship = (order.shippingLines?.nodes ?? []).filter((s: any) => !s.isRemoved);
+  const shipping = round(ship.reduce((x: number, s: any) => x + money(s.discountedPriceSet?.presentmentMoney?.amount ?? s.discountedPriceSet?.shopMoney?.amount), 0));
+  if (ship.length > 1) warnings.push("The order had more than one shipping line. The new order has one with their combined price.");
+
+  // Collective adds its own tags and supplier attributes to the new order; copying the old ones would point at the old partner orders.
+  const supplierNames = new Set(suppliersOf(order).map((s) => s.name.toLowerCase()));
+  const tags = [...(order.tags ?? []).filter((t: string) => t !== "Shopify Collective" && !supplierNames.has(String(t).toLowerCase()) && t !== "Replacement"), "Replacement"];
+  const customAttributes = (order.customAttributes ?? [])
+    .filter((a: any) => a.key && !/ orders$/.test(a.key) && !/ shipping cost to this zone$/.test(a.key))
+    .map((a: any) => ({ key: a.key, value: String(a.value ?? "") }));
+  customAttributes.push({ key: "Replaces order", value: String(order.name) });
+
+  const input: Record<string, unknown> = {
+    lineItems, tags, customAttributes,
+    note: [`Replaces ${order.name} (cancelled after an edit).`, order.note].filter(Boolean).join("\n\n"),
+    email: order.email ?? undefined, phone: order.phone ?? undefined,
+    shippingAddress: addr(order.shippingAddress), billingAddress: addr(order.billingAddress),
+    taxExempt: !!order.taxExempt, presentmentCurrencyCode: currency, poNumber: order.poNumber ?? undefined,
+    ...(order.customer?.id ? { purchasingEntity: { customerId: order.customer.id } } : {}),
+    ...(ship.length ? { shippingLine: { title: ship[0].title ?? "Shipping", priceWithCurrency: { amount: shipping.toFixed(2), currencyCode: currency } } } : {}),
+  };
+  if (!order.shippingAddress && lineItems.some((l) => l.requiresShipping !== false)) warnings.push("The order has no shipping address. Add one on the new order before the partner can ship it.");
+
+  const subtotal = round(lines.reduce((x, l) => x + l.price * l.quantity, 0));
+  const paid = round(money(order.netPaymentSet?.presentmentMoney?.amount ?? order.netPaymentSet?.shopMoney?.amount));
+  return { input, lines, shipping, subtotal, paid, currency, warnings };
+}
 // ===== end logic.ts =====
 
 const CLIENT_ID = Deno.env.get("CURATIST_CLIENT_ID")!;
@@ -1456,6 +1578,72 @@ async function retailersView(shop: string, days: number) {
   return { days, retailers: rows, benchmark: bench, linked: (links ?? []).length };
 }
 
+// ===== Replace an edited order (Dec 30, 2026) =====
+// Needs the optional scopes write_orders + write_draft_orders, asked for in the app the first time it's used.
+const REPLACE_SCOPES = ["write_orders", "write_draft_orders"];
+async function missingScopes(shop: string, token: string, need: string[]) {
+  const d: any = await gql(shop, token, `{ currentAppInstallation { accessScopes { handle } } }`);
+  const have = new Set((d.currentAppInstallation.accessScopes ?? []).map((x: any) => x.handle));
+  return need.filter((x) => !have.has(x));
+}
+const ADDRESS = `address1 address2 city company countryCodeV2 provinceCode zip firstName lastName phone`;
+const STUCK_FIELDS = `
+  id name createdAt cancelledAt closed edited customAttributes { key value }
+  lineItems(first: 100) { nodes { id vendor } }
+  fulfillmentOrders(first: 20) { nodes { status requestStatus assignedLocation { name } lineItems(first: 100) { nodes { lineItem { id } } } } }
+`;
+const REPLACE_FIELDS = `
+  id name createdAt cancelledAt closed edited displayFulfillmentStatus note email phone taxExempt poNumber presentmentCurrencyCode tags
+  customer { id } customAttributes { key value }
+  shippingAddress { ${ADDRESS} } billingAddress { ${ADDRESS} }
+  shippingLines(first: 5, includeRemovals: false) { nodes { title isRemoved discountedPriceSet { shopMoney { amount } presentmentMoney { amount } } } }
+  netPaymentSet { shopMoney { amount } presentmentMoney { amount } }
+  lineItems(first: 100) { nodes {
+    id title vendor sku quantity currentQuantity requiresShipping taxable variant { id }
+    customAttributes { key value }
+    discountedUnitPriceAfterAllDiscountsSet { shopMoney { amount } presentmentMoney { amount } }
+  } }
+  fulfillmentOrders(first: 20) { nodes { status requestStatus assignedLocation { name } lineItems(first: 100) { nodes { lineItem { id } } } } }
+  fulfillments(first: 10) { status }
+`;
+async function stuckOrders(shop: string, token: string) {
+  const vend = await partnerVendors(shop);
+  const since = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10);
+  const d: any = await gql(shop, token, `query($q: String) { orders(first: 100, sortKey: CREATED_AT, reverse: true, query: $q) { nodes { ${STUCK_FIELDS} } } }`,
+    { q: `tag:'Shopify Collective' status:open created_at:>=${since}` });
+  return (d.orders.nodes ?? []).map((o: any) => stuckAfterEdit(o, vend.map, vend.names)).filter(Boolean);
+}
+async function replacePlan(shop: string, token: string, orderId: string, edits: any) {
+  const d: any = await gql(shop, token, `query($id: ID!) { order(id: $id) { ${REPLACE_FIELDS} } }`, { id: orderId });
+  const o = d.order;
+  if (!o) throw new Error("We couldn't find that order.");
+  if (o.cancelledAt) throw new Error(`${o.name} is already cancelled.`);
+  if ((o.fulfillments ?? []).some((f: any) => f.status === "SUCCESS" || f.status === "OPEN" || f.status === "PENDING"))
+    throw new Error(`Part of ${o.name} has already shipped, so it can't be swapped for a copy. Edit the items that haven't shipped instead, or ask the partner.`);
+  const vend = await partnerVendors(shop);
+  return { order: o, plan: replacementDraft(o, edits ?? {}), stuck: stuckAfterEdit(o, vend.map, vend.names) };
+}
+// Place the copy first, then cancel the old order without refunding (the customer's payment stays as it was),
+// so the customer is never left without an order. Collective sends the new order to the partner on its own.
+async function replaceOrder(shop: string, token: string, orderId: string, edits: any) {
+  const { order: o, plan } = await replacePlan(shop, token, orderId, edits);
+  const c: any = await gql(shop, token, `mutation($input: DraftOrderInput!) { draftOrderCreate(input: $input) { draftOrder { id } userErrors { field message } } }`, { input: plan.input });
+  const ce = c.draftOrderCreate.userErrors ?? [];
+  if (ce.length) throw new Error("Shopify didn't make the new order: " + ce.map((e: any) => e.message).join("; "));
+  const draftId = c.draftOrderCreate.draftOrder.id;
+  const done: any = await gql(shop, token, `mutation($id: ID!) { draftOrderComplete(id: $id) { draftOrder { order { id name } } userErrors { field message } } }`, { id: draftId });
+  const de = done.draftOrderComplete.userErrors ?? [];
+  if (de.length) throw new Error(`The new order is saved as a draft but wasn't placed: ${de.map((e: any) => e.message).join("; ")}. ${o.name} was not cancelled.`);
+  const placed = done.draftOrderComplete.draftOrder.order;
+  const x: any = await gql(shop, token, `mutation($id: ID!, $note: String) { orderCancel(orderId: $id, reason: OTHER, restock: true, notifyCustomer: false, staffNote: $note,
+      refundMethod: { originalPaymentMethodsRefund: false }) { job { id } orderCancelUserErrors { field message } } }`,
+    { id: o.id, note: `Replaced by ${placed.name} in The Collectivist.` });
+  const xe = x.orderCancel.orderCancelUserErrors ?? [];
+  await db.from("curatist_replacements").insert({ shop, old_order_id: o.id, old_order_name: o.name, new_order_id: placed.id, new_order_name: placed.name,
+    lines: plan.lines, cancel_error: xe.length ? xe.map((e: any) => e.message).join("; ") : null });
+  if (xe.length) return { new_order: placed, cancelled: false, error: `${placed.name} is placed, but Shopify didn't cancel ${o.name}: ${xe.map((e: any) => e.message).join("; ")}. Cancel it by hand without a refund.` };
+  return { new_order: placed, cancelled: true };
+}
 async function currentPlan(shop: string, token: string, app: App) {
   if (app.private) return { plan: "pro", status: "ACTIVE", test: false };
   // A store in the new plan list keeps its plan name; anything unknown counts as Free.
@@ -1746,6 +1934,36 @@ Deno.serve(async (req) => {
           return json({ filename: `collective-profit-${days}d.csv`, csv: ledgerCsv(rows) });
         }
         return json({ days, totals: ledgerTotals(rows), rows: rows.slice(0, 500), more: Math.max(0, rows.length - 500), payouts_access: s!.payouts_access ?? null });
+      }
+      case "stuck_orders": {
+        const missing = await missingScopes(shop, token, REPLACE_SCOPES);
+        return json({ orders: await stuckOrders(shop, token), missing_scopes: missing });
+      }
+      case "replace_preview": {
+        let id = String(body.order_id ?? "");
+        if (!id && body.name) {
+          const q = String(body.name).replace(/[^0-9A-Za-z#-]/g, "");
+          const f: any = await gql(shop, token, `query($q: String) { orders(first: 1, query: $q) { nodes { id } } }`, { q: `name:${q.startsWith("#") ? q : "#" + q}` });
+          id = f.orders.nodes[0]?.id ?? "";
+          if (!id) return fail("No order with that number.", 404);
+        }
+        const { order: o, plan: p, stuck } = await replacePlan(shop, token, id, body.edits);
+        const items = (o.lineItems.nodes ?? []).map((li: any) => ({ id: li.id, title: li.title, vendor: li.vendor, quantity: li.currentQuantity ?? li.quantity,
+          price: Number(li.discountedUnitPriceAfterAllDiscountsSet?.presentmentMoney?.amount ?? 0) }));
+        return json({ order: { id: o.id, name: o.name, created_at: o.createdAt, edited: o.edited, items }, stuck,
+          lines: p.lines, subtotal: p.subtotal, shipping: p.shipping, paid: p.paid, currency: p.currency, warnings: p.warnings,
+          missing_scopes: await missingScopes(shop, token, REPLACE_SCOPES) });
+      }
+      case "find_variant": {
+        const q = String(body.q ?? "").slice(0, 80);
+        const d: any = await gql(shop, token, `query($q: String) { productVariants(first: 10, query: $q) { nodes { id title price product { title vendor status } } } }`, { q });
+        return json({ variants: (d.productVariants.nodes ?? []).filter((v: any) => v.product?.status === "ACTIVE")
+          .map((v: any) => ({ id: v.id, title: v.title === "Default Title" ? v.product.title : `${v.product.title} (${v.title})`, vendor: v.product.vendor, price: Number(v.price) })) });
+      }
+      case "replace_order": {
+        const missing = await missingScopes(shop, token, REPLACE_SCOPES);
+        if (missing.length) return fail("Allow The Collectivist to edit orders first.", 403);
+        return json(await replaceOrder(shop, token, String(body.order_id ?? ""), body.edits));
       }
       case "margins": {
         if (!plan.features) return json({ locked: true, items: [] });
